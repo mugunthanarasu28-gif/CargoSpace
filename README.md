@@ -1,6 +1,6 @@
 # CargoSpace
 
-Web app where small exporters and importers find and book spare space in partially filled containers, trucks, rail wagons and air ULDs from verified local logistics providers. Works on phones and desktops.
+Web app where small exporters and importers find and book spare space in partially filled containers, trucks, rail wagons and air ULDs from verified local logistics providers. It runs in any browser and as Android and iOS apps, all from the same code.
 
 ## Run it
 
@@ -29,39 +29,51 @@ Data lives in `data/cargo.db`. Delete that folder to start fresh. Set `SEED_DEMO
 
 **Trader self-registration.** Exporters and importers sign up instantly with no checks.
 
-**Live container-wise availability.** Approved providers list each container/vehicle with trip, capacity (CBM and kg), space already filled offline, and price per CBM. All traders and approved providers see free space per container, with a fill bar, filters by mode/route/minimum CBM, and live updates over WebSockets the moment anyone books, pays or edits.
+**Trips, like ride sharing.** Approved providers publish a trip in four short steps: route with up to 8 stops, date and time, free space, and price per CBM to each place. They choose whether bookings confirm instantly or wait for their answer.
 
-**Click to book and pay.** A trader picks CBM and weight, sees the total, and the space is held for `HOLD_MINUTES` (15) while they pay. Overbooking is blocked inside a database transaction. Unpaid holds expire and the space is released automatically. Payment is verified on the server by signature before a booking is confirmed.
+**Search by from, to and date.** Results show price, free space, rating and any stops, and update live. A search for part of a route finds trips passing through both places, priced for that part. Common city names match each other, such as Madras and Chennai. Traders can create an alert for a route.
 
-**Chat.** One-to-one trader and provider chat with real-time delivery, typing indicator and unread counts. Traders start a chat from any container; providers from a booking.
+**Ask, accept, contact.** A trader asks for space and the provider accepts or declines within 24 hours, after which the request ends by itself. Phone numbers are shared once a booking is confirmed; before that, they chat. There is no payment in the app, and the price shown is an estimate. Space is counted for each leg between stops, so it is never overbooked. Either side can cancel before departure.
 
-## Payment gateway
+**Ratings.** After the trip leaves, each side rates the other. Ratings show once both have rated, or after 14 days.
 
-`src/payments/` holds swappable gateways behind one small interface (`createOrder`, `verifyPayment`, `publicConfig`, optional `verifyWebhook`).
+**Chat and notifications.** One-to-one chat with typing indicator and unread counts, plus a notification list that keeps what happened while the app was closed.
 
-- **mock** (default): a simulated checkout so the full flow works without any account. Never use in production.
-- **razorpay**: set `PAYMENT_GATEWAY=razorpay`, `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET` (test keys start with `rzp_test_`). Uses Razorpay Orders + Checkout and verifies the payment signature. For webhooks, point Razorpay at `POST /api/webhooks/razorpay` and set `RAZORPAY_WEBHOOK_SECRET`.
+**Safety and accounts.** Users accept terms at sign-up, can report or block each other, and can delete their account in the app or at `/delete-account`. Admins review reports and suspend users. Abusive words are stopped before posting.
 
-To add another gateway (Cashfree, PayU, Stripe), add a module with the same shape and select it in `src/payments/index.js`.
+## Phone apps
+
+`mobile/` wraps the same screens as Android and iOS apps with [Capacitor](https://capacitorjs.com). The screens ship inside the app and talk to your hosted server.
+
+```bash
+npm install
+cd mobile && npm install
+CARGOSPACE_SERVER=https://your-server npm run sync   # PowerShell: $env:CARGOSPACE_SERVER="https://your-server"; npm run sync
+npx cap open android                                 # needs Android Studio; `ios` needs a Mac with Xcode
+```
+
+GitHub Actions builds both apps on every pull request and uses them on an Android emulator and an iPhone simulator. To publish, follow [docs/STORE_GUIDE.md](docs/STORE_GUIDE.md). Hosting is described in `render.yaml`.
 
 ## Stack
 
 Node.js + Express, SQLite (`node:sqlite`), Socket.IO for live availability and chat, and a plain HTML/CSS/JS single-page front end with no build step.
 
 ```
-src/server.js        API routes, booking/payment logic, realtime
+src/server.js        API routes, booking logic, realtime
 src/db.js            schema and demo seed
 src/quality.js       provider data-quality scoring
-src/payments/        mock and Razorpay gateways
 public/              index.html, app.js, styles.css
+src/places.js        other names for the same city
+src/clock.js         Indian date and time
+src/pages.js         privacy, terms, support and account deletion pages
 test/flow.test.js    end-to-end test
+mobile/              Android and iOS apps
 ```
 
 ## Not in this first version
 
 - Document uploads for provider applications (GST certificate, licence scans)
-- Email/SMS notifications, password reset, OTP verification
-- Refunds and cancellation of paid bookings (handled by chat for now)
-- Invoices/GST on bookings, provider payouts (Razorpay Route could split payments)
-- Map/distance search for "nearby" containers (currently text match on origin/destination)
-- Production hardening: HTTPS, rate limiting, Postgres for multi-server deployments
+- Push, email or SMS notifications, password reset, OTP verification
+- Online payment (removed; see git history for the earlier Razorpay version), invoices/GST
+- Map and distance search (places match by name)
+- Postgres for running more than one server

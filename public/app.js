@@ -1,7 +1,10 @@
 /* CargoSpace front end: a small hash-routed single page app with no build step. */
 (() => {
   const $app = document.getElementById('app');
-  const state = { user: null, provider: null, payment: null, socket: null, unread: 0, containers: new Map(), activeConvo: null };
+  const state = { user: null, provider: null, socket: null, unread: 0, containers: new Map(), activeConvo: null, token: null, notes: 0, moves: 0 };
+  // Inside the phone apps, native.js provides this and SERVER is the hosted address. In a browser both are empty.
+  const native = window.CargoNative || null;
+  const SERVER = window.CARGOSPACE_SERVER || '';
 
   // ---------- utilities ----------
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -9,23 +12,36 @@
   const fmtDate = (d) => (d ? new Date(d.length === 10 ? d + 'T00:00:00' : d.replace(' ', 'T') + 'Z').toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : '—');
   const fmtTime = (d) => new Date(d.replace(' ', 'T') + 'Z').toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
   const label = (s) => String(s || '').replace(/_/g, ' ');
-  const today = () => new Date().toISOString().slice(0, 10);
+  const today = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date()); // trips run on Indian time
 
   async function api(path, opts = {}) {
-    const res = await fetch(path, {
-      method: opts.method || (opts.body ? 'POST' : 'GET'),
-      headers: opts.body ? { 'Content-Type': 'application/json' } : {},
-      body: opts.body ? JSON.stringify(opts.body) : undefined,
-      credentials: 'same-origin',
-    });
+    const headers = opts.body ? { 'Content-Type': 'application/json' } : {};
+    if (native) headers['X-Client'] = 'app';
+    if (state.token) headers.Authorization = `Bearer ${state.token}`;
+    let res;
+    try {
+      res = await fetch(SERVER + path, {
+        method: opts.method || (opts.body ? 'POST' : 'GET'),
+        headers,
+        body: opts.body ? JSON.stringify(opts.body) : undefined,
+        credentials: 'same-origin',
+      });
+    } catch { throw new Error('Cannot reach CargoSpace. Check your internet connection and try again.'); }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+    if (native && data.token) await setToken(data.token);
     return data;
   }
 
+  async function setToken(token) {
+    state.token = token || null;
+    await native?.saveToken(state.token);
+  }
+
   function toast(msg, ms = 3200) {
+    document.querySelectorAll('.toast').forEach((x) => x.remove());
     const t = document.createElement('div');
-    t.className = 'toast'; t.textContent = msg;
+    t.className = 'toast'; t.setAttribute('role', 'status'); t.textContent = msg; t.onclick = () => t.remove();
     document.body.appendChild(t);
     setTimeout(() => t.remove(), ms);
   }
@@ -58,21 +74,46 @@
     return bg;
   }
 
+  const callLink = (phone) => (phone ? `<a class="tel" href="tel:${esc(String(phone).replace(/[^\d+]/g, ''))}">${esc(phone)}</a>` : '<span class="muted">No phone given</span>');
+
+  // Legal pages live on the server. In the phone apps they open in the phone's browser.
+  const pageLink = (path, text) => `<a href="${esc(SERVER)}${path}" target="_blank" rel="noopener">${text}</a>`;
+  const termsBox = () => `<label class="agree"><input type="checkbox" name="accept_terms" value="true" required><span>I am 18 or over and agree to the ${pageLink('/terms', 'terms of use')} and ${pageLink('/privacy', 'privacy policy')}.</span></label>`;
+
   const go = (hash) => { location.hash = hash; };
   const isMarketUser = () => state.user && (state.user.role !== 'provider' || state.user.provider_status === 'approved');
 
   // ---------- session & realtime ----------
   async function loadMe() {
     const me = await api('/api/me');
-    state.user = me.user; state.provider = me.provider || null; state.payment = me.payment;
+    state.user = me.user; state.provider = me.provider || null;
     if (state.user && !state.socket) connectSocket();
     if (!state.user && state.socket) { state.socket.disconnect(); state.socket = null; }
+    if (!state.user && state.token) await setToken(null);
     if (state.user) refreshUnread();
     renderNav();
+    if (state.user && !state.user.terms_accepted) askForTerms();
+  }
+
+  async function logout() {
+    try { await api('/api/auth/logout', { method: 'POST' }); } catch { /* still log out on this device */ }
+    await setToken(null);
+    state.user = null; state.provider = null; state.unread = 0;
+    state.socket?.disconnect(); state.socket = null;
+    renderNav();
+    go('#/');
+  }
+
+  // Accounts created before the terms existed.
+  function askForTerms() {
+    if (document.getElementById('terms-form')) return;
+    const m = modal(`<h2>Please accept our terms</h2><p>You need to do this once before you can book, list space or chat.</p>
+      <form id="terms-form" class="stack">${termsBox()}<p class="error"></p><button type="submit">Continue</button></form>`);
+    bindForm(m.querySelector('form'), async () => { await api('/api/me/accept-terms', { method: 'POST' }); state.user.terms_accepted = 1; m.remove(); });
   }
 
   function connectSocket() {
-    const s = io({ withCredentials: true });
+    const s = io(SERVER || undefined, state.token ? { auth: { token: state.token } } : { withCredentials: true });
     state.socket = s;
     const setLive = (on) => document.querySelectorAll('.live').forEach((el) => el.classList.toggle('off', !on));
     s.on('connect', () => setLive(true));
@@ -85,8 +126,12 @@
         if (el) { el.textContent = 'typing…'; clearTimeout(el._t); el._t = setTimeout(() => { el.textContent = ''; }, 2000); }
       }
     });
-    s.on('booking:new', () => { toast('New paid booking received'); if (route().name === 'provider') render(); });
-    s.on('booking:update', () => { if (route().name === 'bookings') render(); });
+    s.on('container:removed', (d) => onContainerUpdate({ id: d.id }));
+    s.on('admin:reports', () => { if (route().name === 'admin') render(); });
+    s.on('notification', (n) => { toast(n.body, 5000); state.notes += 1; renderNav(); });
+    const showBookings = () => { if (['bookings', 'provider'].includes(route().name) && !document.querySelector('.modal-bg')) render(); };
+    s.on('booking:changed', showBookings);
+    s.on('booking:cancelled', showBookings);
     s.on('provider:status', async () => { await loadMe(); toast('Your application status changed'); render(); });
     s.on('admin:applications', () => { if (route().name === 'admin') render(); });
   }
@@ -95,6 +140,7 @@
     try {
       const { conversations } = await api('/api/conversations');
       state.unread = conversations.reduce((s, c) => s + c.unread, 0);
+      state.notes = (await api('/api/notifications')).unread;
       renderNav();
     } catch { /* ignore */ }
   }
@@ -109,16 +155,17 @@
     let links = '';
     if (!u) links = link('login', 'login', 'Log in') + link('register', 'register', 'Register');
     else {
-      if (isMarketUser()) links += link('market', 'market', 'Find space');
+      if (isMarketUser()) links += link('market', 'market', 'Search');
+      if (u.role === 'provider' && isMarketUser()) links += link('publish', 'publish', 'Publish');
       if (u.role === 'trader') links += link('bookings', 'bookings', 'My bookings');
-      if (u.role === 'provider') links += link('provider', 'provider', state.user.provider_status === 'approved' ? 'My containers' : 'My application');
+      if (u.role === 'provider') links += link('provider', 'provider', state.user.provider_status === 'approved' ? 'My trips' : 'My application');
       if (u.role === 'admin') links += link('admin', 'admin', 'Provider approvals');
       if (u.role !== 'admin' && isMarketUser()) links += link('chat', 'chat', `Messages${state.unread ? `<span class="badge-dot">${state.unread}</span>` : ''}`);
+      links += link('account', 'account', 'Account');
     }
+    document.body.classList.toggle('signed-in', !!u);
     nav.innerHTML = links;
-    who.innerHTML = u ? `<span>${esc(u.name)} · ${esc(u.role)}</span><button class="ghost" id="logout" style="color:#cfd8e6">Log out</button>` : '';
-    const lo = document.getElementById('logout');
-    if (lo) lo.onclick = async () => { await api('/api/auth/logout', { method: 'POST' }); await loadMe(); go('#/'); };
+    who.innerHTML = u ? `<span class="name">${esc(u.name)} · ${esc(u.role)}</span><a href="#/notifications" class="bell" aria-label="Notifications${state.notes ? `, ${state.notes} new` : ''}">🔔${state.notes ? `<span class="badge-dot">${state.notes}</span>` : ''}</a>` : '';
   }
 
   // ---------- router ----------
@@ -127,7 +174,7 @@
     return { name, args: rest };
   }
 
-  const views = { '': home, login, register, apply, market, bookings, provider, admin, chat };
+  const views = { '': home, login, register, apply, market, trip, user, publish, notifications, bookings, provider, admin, chat, account };
 
   async function render() {
     const r = route();
@@ -137,7 +184,16 @@
     if (r.name === 'market' && !isMarketUser()) return go('#/provider');
     if (r.name !== 'chat') state.activeConvo = null;
     const view = views[r.name] || home;
-    try { await view(...r.args); } catch (e) { $app.innerHTML = `<div class="card"><p class="error">${esc(e.message)}</p></div>`; }
+    $app.onclick = null;
+    try { await view(...r.args); labelCells(); } catch (e) { $app.innerHTML = `<div class="card"><p class="error">${esc(e.message)}</p></div>`; }
+  }
+
+  // On phones, table rows become cards. Each cell carries its column name for the stylesheet to show.
+  function labelCells() {
+    $app.querySelectorAll('table').forEach((t) => {
+      const heads = [...t.querySelectorAll('th')].map((h) => h.textContent);
+      t.querySelectorAll('tbody tr').forEach((tr) => [...tr.children].forEach((td, i) => { if (heads[i]) td.dataset.label = heads[i]; }));
+    });
   }
 
   function defaultRoute() {
@@ -151,15 +207,16 @@
   function home() {
     $app.innerHTML = `
       <section class="hero stack">
-        <h1>Ship small consignments in spare container space</h1>
-        <p>Exporters and importers find partially filled containers, trucks, wagons and air ULDs from verified local logistics providers, book the space they need and pay online in minutes.</p>
-        <div class="row"><a class="btn" style="background:var(--accent);border-color:var(--accent);color:var(--ink)" href="#/register">I'm a trader</a><a class="btn secondary" href="#/apply">I'm a logistics provider</a><a href="#/login" style="color:#fff">Log in</a></div>
+        <h1>Share the trip. Fill the space.</h1>
+        <p>Going the same way with room to spare? Providers post their trips, traders search by route and date and ask for space, then you call each other and settle the price directly.</p>
+        <div class="row"><a class="btn" style="background:var(--accent);border-color:var(--accent);color:var(--ink)" href="#/register">I have cargo to send</a><a class="btn secondary" href="#/apply">I have space to offer</a><a href="#/login" style="color:#fff">Log in</a></div>
       </section>
       <div class="choices" style="margin-top:20px">
-        <div class="card"><h3>Live availability</h3><p class="muted">See free space container by container, updated the moment someone books.</p></div>
+        <div class="card"><h3>Search like a ride</h3><p class="muted">Pick from, to and date. See trips with their price, free space and ratings, including stops on the way.</p></div>
         <div class="card"><h3>Verified providers</h3><p class="muted">Rail, road, sea and air providers are approved only after an inspection and a data quality review.</p></div>
-        <div class="card"><h3>Book, pay and chat</h3><p class="muted">Reserve space with one click, pay through the gateway and talk to the provider directly.</p></div>
-      </div>`;
+        <div class="card"><h3>Contact directly</h3><p class="muted">Message first, then get the driver's number when your request is accepted. You pay the provider directly.</p></div>
+      </div>
+      <p class="small muted" style="text-align:center;margin-top:20px">${pageLink('/privacy', 'Privacy')} · ${pageLink('/terms', 'Terms')} · ${pageLink('/support', 'Support')}</p>`;
   }
 
   function login() {
@@ -191,6 +248,7 @@
             <label>I am an<select name="trader_type"><option value="exporter">Exporter</option><option value="importer">Importer</option><option value="both">Both</option></select></label>
             <label>Password<input name="password" type="password" minlength="6" required></label>
           </div>
+          ${termsBox()}
           <p class="error"></p>
           <button type="submit">Create account</button>
           <p class="small muted">Run a logistics business? <a href="#/apply">Apply as a provider</a>.</p>
@@ -238,6 +296,7 @@
         <p class="muted">Rail, road, sea and air operators can list spare space once approved. We score the completeness and accuracy of your details, then inspect your yard, fleet or office. Approval follows a passed inspection.</p>
         <form id="f" class="stack">
           ${providerFormFields()}
+          ${termsBox()}
           <p class="error"></p>
           <button type="submit">Submit application</button>
         </form>
@@ -249,195 +308,270 @@
     });
   }
 
-  // ---------- marketplace ----------
-  function containerCard(c) {
-    const usedPct = Math.min(100, ((c.capacity_cbm - c.available_cbm) / c.capacity_cbm) * 100);
-    const canBook = state.user.role === 'trader' && c.available_cbm > 0;
+  // ---------- trips: search, results, details ----------
+  const MODE_NAMES = { road: 'Road', rail: 'Rail', ship: 'Sea', air: 'Air' };
+  const kg = (n) => `${Number(n).toLocaleString('en-IN')} kg`;
+  const dayLabel = (d) => {
+    const days = Math.round((Date.parse(d) - Date.parse(today())) / 864e5);
+    return days === 0 ? 'Today' : days === 1 ? 'Tomorrow' : new Date(d + 'T00:00:00').toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' });
+  };
+  const whenText = (t) => `${dayLabel(t.departure_date)}${t.departure_time ? `, ${t.departure_time}` : ''}`;
+  const stars = (o) => (o.reviews ? `<span class="rating">★ ${o.rating} <span class="muted">(${o.reviews})</span></span>` : '<span class="muted small">No ratings yet</span>');
+  const CITIES = ['Ahmedabad', 'Bengaluru', 'Chennai', 'Coimbatore', 'Delhi', 'Dubai', 'Ernakulam', 'Hosur', 'Hyderabad', 'JNPT, Mumbai', 'Kochi', 'Kolkata', 'Ludhiana', 'Madurai', 'Mumbai', 'Mundra Port', 'Nagpur', 'Pune', 'Salem', 'Surat', 'Thoothukudi', 'Tiruchirappalli', 'Tiruppur', 'Vijayawada', 'Visakhapatnam'];
+  const cityList = `<datalist id="cities">${CITIES.map((c) => `<option>${c}</option>`).join('')}</datalist>`;
+
+  function tripCard(c) {
+    const m = c.match || { from_pos: 0, to_pos: c.points.length - 1, from: c.origin, to: c.destination, price_per_cbm: c.price_per_cbm, available_cbm: c.available_cbm, available_kg: c.available_kg };
+    const part = m.from_pos > 0 || m.to_pos < c.points.length - 1;
     return `
-      <article class="card container-card" data-cid="${c.id}">
-        <div class="row spread"><span class="pill ${esc(c.mode)}">${c.mode === 'ship' ? 'sea' : esc(c.mode)}</span><span class="small muted">${esc(c.container_type)} · ${esc(c.code)}</span></div>
-        <h3 class="route">${esc(c.origin)}<span class="arrow">→</span>${esc(c.destination)}</h3>
-        <div class="small muted">Departs ${fmtDate(c.departure_date)}${c.arrival_date ? ` · arrives ${fmtDate(c.arrival_date)}` : ''}</div>
-        <div class="meter" title="${c.fill_pct}% filled"><div class="used" style="width:${usedPct}%"></div><div class="free" style="width:${100 - usedPct}%"></div></div>
-        <div class="small muted">${c.fill_pct}% filled</div>
-        <div class="stats">
-          <div><b>${c.available_cbm}</b><span>CBM free</span></div>
-          <div><b>${Number(c.available_kg).toLocaleString('en-IN')}</b><span>kg free</span></div>
-          <div><b>${inr(c.price_per_cbm)}</b><span>per CBM</span></div>
-        </div>
-        <div class="small">By <b>${esc(c.provider_company || c.provider_name)}</b></div>
-        ${c.notes ? `<div class="small muted">${esc(c.notes)}</div>` : ''}
-        <div class="row" style="margin-top:10px">
-          ${canBook ? `<button data-book="${c.id}">Book space</button>` : ''}
-          ${state.user.role === 'trader' ? `<button class="secondary" data-chat="${c.provider_id}" data-container="${c.id}">Message provider</button>` : ''}
-          ${c.available_cbm <= 0 ? '<span class="pill rejected">Full</span>' : ''}
-        </div>
-      </article>`;
+      <a class="card trip" data-cid="${c.id}" href="#/trip/${c.id}/${m.from_pos}/${m.to_pos}">
+        <div class="row spread"><b>${esc(whenText(c))}</b><span class="price">${inr(m.price_per_cbm)}<small> / CBM</small></span></div>
+        <ol class="line"><li>${esc(m.from)}</li><li>${esc(m.to)}</li></ol>
+        ${part ? `<div class="small muted">Part of ${esc(c.origin)} to ${esc(c.destination)}</div>` : c.stops.length ? `<div class="small muted">Via ${esc(c.stops.map((s) => s.place).join(', '))}</div>` : ''}
+        <div class="small"><b>${m.available_cbm > 0 ? `${m.available_cbm} CBM · ${kg(m.available_kg)} free` : 'Full'}</b></div>
+        <div class="row spread foot"><span><b>${esc(c.provider_company || c.provider_name)}</b> ${stars(c)}</span>
+          <span class="row tags"><span class="pill ${esc(c.mode)}">${MODE_NAMES[c.mode]}</span>${c.instant_book ? '<span class="pill approved">⚡ Instant</span>' : ''}</span></div>
+      </a>`;
   }
 
   async function market() {
     const q = new URLSearchParams(location.hash.split('?')[1] || '');
+    const isTrader = state.user.role === 'trader';
     $app.innerHTML = `
-      <div class="stack">
-        <div class="row spread"><h1 style="margin:0">Available container space</h1><span class="live ${state.socket?.connected ? '' : 'off'}">Live</span></div>
-        <form id="filters" class="card"><div class="fields">
-          <label>Mode<select name="mode"><option value="">Any</option><option value="road">Road</option><option value="rail">Rail</option><option value="ship">Sea</option><option value="air">Air</option></select></label>
-          <label>From<input name="origin" placeholder="e.g. Chennai"></label>
-          <label>To<input name="destination" placeholder="e.g. Dubai"></label>
-          <label>Need at least (CBM)<input name="min_cbm" type="number" step="0.1" min="0"></label>
-        </div><div class="row" style="margin-top:12px"><button type="submit">Search</button><button type="reset" class="secondary">Clear</button></div></form>
-        <div id="grid" class="grid"></div>
+      <div class="stack medium">
+        <div class="row spread"><h1 style="margin:0">Where is your cargo going?</h1><span class="live ${state.socket?.connected ? '' : 'off'}">Live</span></div>
+        <form id="filters" class="card stack">
+          <div class="fields search">
+            <label>From<input name="origin" list="cities" placeholder="e.g. Tiruppur" autocomplete="off"></label>
+            <label>To<input name="destination" list="cities" placeholder="e.g. Mumbai" autocomplete="off"></label>
+            <label>Date<input name="date" type="date" min="${today()}"></label>
+          </div>${cityList}
+          <details id="more"><summary>More filters</summary><div class="fields search" style="margin-top:12px">
+            <label>Transport<select name="mode"><option value="">Any</option>${Object.entries(MODE_NAMES).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></label>
+            <label>Space needed (CBM)<input name="min_cbm" type="number" step="0.1" min="0"></label>
+            <label>Weight (kg)<input name="min_kg" type="number" step="1" min="0"></label>
+            <label>Sort by<select name="sort"><option value="">Earliest departure</option><option value="price">Lowest price</option><option value="space">Most free space</option></select></label>
+          </div></details>
+          <div class="row"><button type="submit">Search</button><button type="reset" class="secondary">Clear</button></div>
+        </form>
+        <div id="grid" class="stack"></div>
       </div>`;
     const f = document.getElementById('filters');
     for (const [k, v] of q) if (f.elements[k]) f.elements[k].value = v;
+    if (['mode', 'min_cbm', 'min_kg', 'sort'].some((k) => q.get(k))) document.getElementById('more').open = true;
     const load = async () => {
       const params = new URLSearchParams(Object.entries(formData(f)).filter(([, v]) => v));
+      history.replaceState(null, '', `#/market${String(params) ? `?${params}` : ''}`); // so Back returns to the same results
       const { containers } = await api('/api/containers?' + params);
       state.containers = new Map(containers.map((c) => [c.id, c]));
-      state.filters = Object.fromEntries(params);
-      drawGrid();
+      const grid = document.getElementById('grid');
+      if (!grid) return;
+      const from = params.get('origin'); const to = params.get('destination');
+      const alert = isTrader && from && to ? `<div class="card row spread"><span>Get told when a new ${esc(from)} to ${esc(to)} trip is posted${params.get('date') ? ` for ${esc(dayLabel(params.get('date')))}` : ''}.</span><button class="secondary" id="mk-alert">Create alert</button></div>` : '';
+      grid.innerHTML = (containers.length ? `<p class="muted small">${containers.length} trip${containers.length === 1 ? '' : 's'}</p>${containers.map(tripCard).join('')}`
+        : `<div class="card empty">No trips match your search right now.${params.get('date') ? ' Try another date, or clear it to see every day.' : ''}</div>`) + alert;
+      const mk = document.getElementById('mk-alert');
+      if (mk) mk.onclick = async () => {
+        try { await api('/api/alerts', { body: { origin: from, destination: to, date: params.get('date') || '' } }); toast('Alert created. See it under Account.'); mk.disabled = true; } catch (e) { toast(e.message); }
+      };
     };
-    f.addEventListener('submit', (e) => { e.preventDefault(); load(); });
-    f.addEventListener('reset', () => setTimeout(load));
-    document.getElementById('grid').addEventListener('click', (e) => {
-      const b = e.target.closest('[data-book]'); if (b) openBooking(Number(b.dataset.book));
-      const ch = e.target.closest('[data-chat]'); if (ch) startChat({ provider_id: Number(ch.dataset.chat), container_id: Number(ch.dataset.container) });
-    });
+    state.reloadMarket = load;
+    const search = () => load().catch((e) => toast(e.message));
+    f.addEventListener('submit', (e) => { e.preventDefault(); search(); });
+    f.addEventListener('reset', () => setTimeout(search));
     await load();
   }
 
-  function drawGrid() {
-    const grid = document.getElementById('grid');
-    if (!grid) return;
-    const list = [...state.containers.values()].sort((a, b) => a.departure_date.localeCompare(b.departure_date));
-    grid.innerHTML = list.length ? list.map(containerCard).join('') : '<div class="card empty">No open containers match your search right now. New space appears here live.</div>';
+  async function trip(id, from, to) {
+    const { container: c } = await api(`/api/containers/${Number(id)}`);
+    const last = c.points.length - 1;
+    const pick = { from: Math.min(Math.max(Number(from) || 0, 0), last - 1), to: Number(to) || last };
+    if (pick.to <= pick.from || pick.to > last) pick.to = last;
+    const u = state.user;
+    const mine = c.provider_id === u.id;
+    // Same sums as the server's segment(): the fullest leg on the way decides what fits.
+    const part = () => {
+      const legs = c.legs.slice(pick.from, pick.to);
+      return {
+        price: +(c.points[pick.to].price - c.points[pick.from].price).toFixed(2),
+        cbm: Math.max(0, +(c.capacity_cbm - c.provider_used_cbm - Math.max(...legs.map((l) => l.cbm))).toFixed(2)),
+        kg: Math.max(0, +(c.capacity_kg - c.provider_used_kg - Math.max(...legs.map((l) => l.kg))).toFixed(1)),
+      };
+    };
+    const draw = () => {
+      const p = part();
+      const options = (min, max, sel) => c.points.slice(min, max + 1).map((x, i) => `<option value="${min + i}" ${min + i === sel ? 'selected' : ''}>${esc(x.place)}</option>`).join('');
+      $app.innerHTML = `
+        <div class="stack medium" id="trip" data-cid="${c.id}">
+          <a href="#/market" class="small" id="back">← Back to results</a>
+          <h1>${esc(whenText(c))}</h1>
+          <div class="card">
+            <ol class="line full">${c.points.map((x, i) => `<li class="${i < pick.from || i > pick.to ? 'off' : ''}">${esc(x.place)}${i === last && c.arrival_date ? `<span class="small muted"> · arrives ${fmtDate(c.arrival_date)}</span>` : ''}</li>`).join('')}</ol>
+            ${c.stops.length && u.role === 'trader' ? `<div class="fields search" style="margin-top:12px"><label>Load at<select id="from">${options(0, last - 1, pick.from)}</select></label><label>Unload at<select id="to">${options(pick.from + 1, last, pick.to)}</select></label></div>` : ''}
+          </div>
+          <div class="card">
+            <div class="row spread"><span>Price per CBM</span><b class="score">${inr(p.price)}</b></div>
+            <div class="stats two"><div><b>${p.cbm}</b><span>CBM free</span></div><div><b>${Number(p.kg).toLocaleString('en-IN')}</b><span>kg free</span></div></div>
+            <p class="small muted" style="margin-bottom:0">No payment in the app. You pay the provider directly.</p>
+          </div>
+          <div class="card">
+            <a class="person" href="#/user/${c.provider_id}"><span class="avatar">${esc((c.provider_company || c.provider_name)[0])}</span><span><b>${esc(c.provider_company || c.provider_name)}</b><br>${stars(c)} <span class="pill approved">✓ Inspected</span></span><span class="chev">›</span></a>
+            ${c.contact_name ? `<p class="small">Driver or contact: <b>${esc(c.contact_name)}</b>${c.contact_phone ? ` · ${callLink(c.contact_phone)}` : ''}</p>` : ''}
+            ${!c.contact_phone && u.role === 'trader' ? '<p class="small muted">You get the phone number when your booking is confirmed. Until then, send a message.</p>' : ''}
+            <ul class="facts small">
+              <li>${c.instant_book ? '⚡ Your booking is confirmed instantly' : 'The provider accepts or declines each request, within 24 hours'}</li>
+              <li>${MODE_NAMES[c.mode]} · ${esc(c.container_type)}</li>
+              ${c.cargo_details ? `<li>${esc(c.cargo_details)}</li>` : ''}${c.notes ? `<li>${esc(c.notes)}</li>` : ''}
+            </ul>
+            ${u.role === 'trader' ? `<div class="row"><button class="secondary" id="msg">Message provider</button><button class="ghost" id="rep">Report</button></div>` : ''}
+          </div>
+          ${mine ? `<a class="btn" href="#/publish/${c.id}">Edit this trip</a>` : ''}
+          ${u.role === 'trader' ? `<div class="cta">${c.listed && p.cbm > 0 ? `<button data-book>${c.instant_book ? '⚡ Book space' : 'Ask for space'}</button>` : `<button disabled>${c.listed ? 'Full' : 'No longer open'}</button>`}</div>` : ''}
+        </div>`;
+      const on = (sel, ev, fn) => { const el = $app.querySelector(sel); if (el) el[ev] = fn; };
+      on('#back', 'onclick', (e) => { if (state.moves > 1) { e.preventDefault(); history.back(); } });
+      on('#from', 'onchange', (e) => { pick.from = Number(e.target.value); if (pick.to <= pick.from) pick.to = last; draw(); });
+      on('#to', 'onchange', (e) => { pick.to = Number(e.target.value); draw(); });
+      on('#msg', 'onclick', () => startChat({ provider_id: c.provider_id, container_id: c.id }));
+      on('#rep', 'onclick', () => reportUser({ user_id: c.provider_id, container_id: c.id }, c.provider_company || c.provider_name));
+      on('[data-book]', 'onclick', () => openBooking(c, pick, part()));
+    };
+    draw();
   }
 
-  function matchesFilters(c) {
-    const f = state.filters || {};
-    if (c.status !== 'open' || c.departure_date < today()) return false;
-    if (f.mode && c.mode !== f.mode) return false;
-    if (f.origin && !c.origin.toLowerCase().includes(f.origin.toLowerCase())) return false;
-    if (f.destination && !c.destination.toLowerCase().includes(f.destination.toLowerCase())) return false;
-    if (f.min_cbm && c.available_cbm < Number(f.min_cbm)) return false;
-    return true;
-  }
-
+  let marketTimer;
   function onContainerUpdate(c) {
-    const r = route().name;
-    if (r === 'market') {
-      if (matchesFilters(c)) state.containers.set(c.id, c); else state.containers.delete(c.id);
-      drawGrid();
-      document.querySelector(`[data-cid="${c.id}"]`)?.classList.add('flash');
+    const r = route();
+    if (r.name === 'market') { // the server decides what matches, so ask it again
+      clearTimeout(marketTimer);
+      marketTimer = setTimeout(() => { if (route().name === 'market') state.reloadMarket?.().catch(() => {}); }, 400);
     }
-    if (r === 'provider' && c.provider_id === state.user.id) render();
-    const live = document.getElementById('bk-avail');
-    if (live && Number(live.dataset.cid) === c.id) live.textContent = `${c.available_cbm} CBM and ${Number(c.available_kg).toLocaleString('en-IN')} kg free right now`;
+    if (r.name === 'trip' && Number(r.args[0]) === c.id && !document.querySelector('.modal-bg')) render();
+    if (r.name === 'provider' && c.provider_id === state.user.id && !document.querySelector('.modal-bg')) render();
   }
 
-  function openBooking(id) {
-    const c = state.containers.get(id);
+  function openBooking(c, pick, p) {
     const m = modal(`
-      <h2>Book space</h2>
-      <p><b>${esc(c.origin)} → ${esc(c.destination)}</b><br><span class="small muted">${esc(c.container_type)} ${esc(c.code)} · departs ${fmtDate(c.departure_date)} · ${esc(c.provider_company)}</span></p>
-      <p class="small live" id="bk-avail" data-cid="${c.id}">${c.available_cbm} CBM and ${Number(c.available_kg).toLocaleString('en-IN')} kg free right now</p>
+      <h2>${c.instant_book ? 'Book space' : 'Ask for space'}</h2>
+      <p><b>${esc(c.points[pick.from].place)} → ${esc(c.points[pick.to].place)}</b><br><span class="small muted">${esc(whenText(c))} · ${esc(c.provider_company || c.provider_name)} · ${p.cbm} CBM and ${kg(p.kg)} free</span></p>
       <form id="bk" class="stack">
         <div class="fields">
-          <label>Space needed (CBM)<input name="cbm" type="number" step="0.1" min="0.1" max="${c.available_cbm}" required></label>
-          <label>Gross weight (kg)<input name="weight_kg" type="number" step="1" min="1" max="${c.available_kg}" required></label>
-          <label class="full">What are you shipping?<input name="cargo_description" required placeholder="e.g. 40 cartons of cotton garments, HS 6109"></label>
+          <label>Space needed (CBM)<input name="cbm" type="number" step="0.1" min="0.1" max="${p.cbm}" required></label>
+          <label>Gross weight (kg)<input name="weight_kg" type="number" step="1" min="1" max="${p.kg}" required></label>
+          <label class="full">What are you shipping?<input name="cargo_description" required maxlength="500" placeholder="e.g. 40 cartons of cotton garments"></label>
+          <label class="full">Your phone number<input name="contact_phone" inputmode="tel" value="${esc(state.user.phone || '')}" required></label>
         </div>
-        <div class="row spread"><span>Total</span><b id="bk-total" class="score">${inr(0)}</b></div>
-        <p class="small muted">Space is held for you for a few minutes while you pay. ${state.payment.gateway === 'mock' ? '<b>Test mode:</b> payments are simulated, no money moves.' : 'Payment is handled securely by Razorpay.'}</p>
+        <div class="row spread"><span>Estimated price</span><b id="bk-total" class="score">${inr(0)}</b></div>
+        <p class="small muted">${c.instant_book ? 'Your space is confirmed at once.' : 'The provider answers within 24 hours. Space is held only after they accept.'} Phone numbers are shared once it is confirmed, and you pay the provider directly.</p>
         <p class="error"></p>
-        <div class="row"><button type="submit">Proceed to pay</button><button type="button" class="secondary" data-close>Cancel</button></div>
+        <div class="row"><button type="submit">${c.instant_book ? 'Confirm booking' : 'Send request'}</button><button type="button" class="secondary" data-close>Cancel</button></div>
       </form>`);
     const form = m.querySelector('#bk');
-    form.cbm.addEventListener('input', () => { m.querySelector('#bk-total').textContent = inr((Number(form.cbm.value) || 0) * c.price_per_cbm); });
+    form.cbm.addEventListener('input', () => { m.querySelector('#bk-total').textContent = inr((Number(form.cbm.value) || 0) * p.price); });
     bindForm(form, async (d) => {
-      const r = await api('/api/bookings', { body: { ...d, container_id: c.id } });
+      const { booking: b } = await api('/api/bookings', { body: { ...d, container_id: c.id, from_pos: pick.from, to_pos: pick.to } });
       m.remove();
-      await pay(r.booking, r.payment, c);
+      const done = modal(b.contact ? `
+        <h2>Space booked</h2>
+        <p>Call <b>${esc(b.contact.name)}</b> (${esc(b.contact.company)}) to agree pickup and payment.</p>
+        <p class="score">${callLink(b.contact.phone)}</p>
+        <div class="row"><button data-close id="bk-done">See my bookings</button></div>` : `
+        <h2>Request sent</h2>
+        <p>We will tell you when <b>${esc(c.provider_company || c.provider_name)}</b> answers. You will get the driver's phone number once they accept.</p>
+        <div class="row"><button data-close id="bk-done">See my bookings</button></div>`);
+      done.querySelector('#bk-done').onclick = () => go('#/bookings');
     });
   }
 
-  // ---------- payment ----------
-  function loadScript(src) {
-    return new Promise((res, rej) => {
-      if (document.querySelector(`script[src="${src}"]`)) return res();
-      const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = () => rej(new Error('Could not load the payment window'));
-      document.head.appendChild(s);
-    });
-  }
-
-  async function finishPayment(booking, paymentId, signature) {
-    try {
-      await api(`/api/bookings/${booking.id}/verify`, { body: { paymentId, signature } });
-      toast('Payment received. Your space is booked!');
-      go('#/bookings');
-    } catch (e) { toast(e.message, 6000); go('#/bookings'); }
-  }
-
-  async function pay(booking, p, c) {
-    if (p.gateway === 'razorpay') {
-      await loadScript(p.checkoutScript);
-      const rz = new window.Razorpay({
-        key: p.keyId, amount: p.amountPaise, currency: p.currency, order_id: p.orderId,
-        name: 'CargoSpace', description: `${c.code} ${c.origin} → ${c.destination}`,
-        prefill: { name: state.user.name, email: state.user.email, contact: state.user.phone || '' },
-        theme: { color: '#0b6e4f' },
-        handler: (resp) => finishPayment(booking, resp.razorpay_payment_id, resp.razorpay_signature),
-        modal: { ondismiss: () => { toast('Payment not completed. You can retry from My bookings while the hold lasts.'); go('#/bookings'); } },
-      });
-      rz.on('payment.failed', (r) => toast(r.error?.description || 'Payment failed'));
-      rz.open();
-      return;
-    }
-    // Mock checkout (no gateway account configured)
+  function cancelBooking(id) {
     const m = modal(`
-      <h2>Test payment</h2>
-      <p class="muted small">No payment gateway keys are configured, so this simulated checkout stands in for Razorpay.</p>
-      <p>Order <code>${esc(p.orderId)}</code></p>
-      <p class="score">${inr(p.amountPaise / 100)}</p>
-      <div class="row"><button id="mp-ok">Pay (simulate success)</button><button class="secondary" id="mp-no">Cancel</button></div>`);
-    m.querySelector('#mp-ok').onclick = async () => {
-      const sim = await api(`/api/bookings/${booking.id}/mock-pay`, { method: 'POST' });
+      <h2>Cancel this booking?</h2>
+      <p>The space is released for other traders. Call the other person too if you have already agreed a pickup.</p>
+      <div class="row"><button class="danger" id="cx-yes">Cancel booking</button><button class="secondary" data-close>Keep it</button></div>`);
+    m.querySelector('#cx-yes').onclick = async () => {
       m.remove();
-      await finishPayment(booking, sim.paymentId, sim.signature);
+      try { await api(`/api/bookings/${id}/cancel`, { method: 'POST' }); toast('Booking cancelled'); } catch (e) { toast(e.message); }
+      render();
     };
-    m.querySelector('#mp-no').onclick = () => { m.remove(); toast('Payment not completed. You can retry from My bookings while the hold lasts.'); go('#/bookings'); };
   }
 
-  // ---------- trader bookings ----------
+  function rate(id, name) {
+    const m = modal(`<h2>How was your trip with ${esc(name)}?</h2><form class="stack">
+      <div class="stars" role="radiogroup" aria-label="Rating">${[5, 4, 3, 2, 1].map((n) => `<input type="radio" name="rating" id="st${n}" value="${n}" required><label for="st${n}" title="${n} of 5">★</label>`).join('')}</div>
+      <label>Say a few words (optional)<textarea name="comment" rows="3" maxlength="500"></textarea></label>
+      <p class="small muted">Ratings are shown once you have both rated, or after 14 days.</p>
+      <p class="error"></p><div class="row"><button type="submit">Send rating</button><button type="button" class="secondary" data-close>Not now</button></div></form>`);
+    bindForm(m.querySelector('form'), async (d) => { await api(`/api/bookings/${id}/review`, { body: d }); m.remove(); toast('Thank you for rating'); render(); });
+  }
+
+  // ---------- bookings, as either side sees them ----------
+  const STATUS_TEXT = { pending: 'Waiting for answer', confirmed: 'Confirmed', declined: 'Declined', expired: 'No answer in time', cancelled: 'Cancelled' };
+
+  function bookingCard(b, asProvider) {
+    const name = asProvider ? b.other.name : b.other.company || b.other.name;
+    return `
+      <article class="card booking">
+        <div class="row spread"><b>${esc(whenText(b))}</b><span class="pill ${esc(b.status)}">${STATUS_TEXT[b.status]}</span></div>
+        <ol class="line"><li>${esc(b.from)}</li><li>${esc(b.to)}</li></ol>
+        <p class="small">${b.cbm} CBM · ${kg(b.weight_kg)} · about ${inr(b.amount_paise / 100)}<br>${esc(b.cargo_description)}</p>
+        <a class="person" href="#/user/${b.other.id}"><span class="avatar">${esc(name[0])}</span><span><b>${esc(name)}</b>${asProvider && b.other.company ? `<br><span class="small muted">${esc(b.other.company)}</span>` : ''}<br>${stars(b.other)}</span><span class="chev">›</span></a>
+        ${b.contact ? `<div class="contact row spread"><span>${asProvider ? 'Call the trader' : `Call ${esc(b.contact.name)}`}</span>${callLink(b.contact.phone)}</div>` : ''}
+        <div class="row">
+          ${asProvider && b.status === 'pending' ? `<button data-answer="accept" data-id="${b.id}">Accept</button><button class="secondary" data-answer="decline" data-id="${b.id}">Decline</button>` : ''}
+          ${b.can_review ? `<button data-rate="${b.id}" data-name="${esc(name)}">Rate this trip</button>` : ''}
+          <button class="${asProvider && b.status === 'pending' ? 'ghost' : 'secondary'}" data-chat="${b.other.id}" data-container="${b.container_id}">Message</button>
+          ${!b.left && (b.status === 'confirmed' || (b.status === 'pending' && !asProvider)) ? `<button class="ghost" data-cancel="${b.id}">Cancel</button>` : ''}
+        </div>
+      </article>`;
+  }
+
+  function onBookingClick(e) {
+    const hit = (k) => e.target.closest(`[data-${k}]`);
+    const c = hit('cancel'); if (c) cancelBooking(c.dataset.cancel);
+    const r = hit('rate'); if (r) rate(r.dataset.rate, r.dataset.name);
+    const ch = hit('chat'); if (ch) startChat({ [state.user.role === 'trader' ? 'provider_id' : 'trader_id']: Number(ch.dataset.chat), container_id: Number(ch.dataset.container) });
+    const a = hit('answer');
+    if (a) {
+      a.disabled = true;
+      api(`/api/bookings/${a.dataset.id}/${a.dataset.answer}`, { method: 'POST' })
+        .then(() => toast(a.dataset.answer === 'accept' ? 'Accepted. You can now call each other.' : 'Request declined')).catch((ex) => toast(ex.message)).finally(render);
+    }
+  }
+
   async function bookings() {
     const { bookings: list } = await api('/api/bookings');
+    const now = list.filter((b) => !b.left && ['pending', 'confirmed'].includes(b.status));
+    const past = list.filter((b) => !now.includes(b));
     $app.innerHTML = `
-      <div class="card"><h1>My bookings</h1>
-      ${list.length ? `<div class="table-wrap"><table><thead><tr><th>Container</th><th>Route</th><th>Departs</th><th>Space</th><th>Amount</th><th>Status</th><th></th></tr></thead><tbody>
-      ${list.map((b) => `<tr>
-        <td><span class="pill ${esc(b.mode)}">${b.mode === 'ship' ? 'sea' : esc(b.mode)}</span><br>${esc(b.code)}<br><span class="small muted">${esc(b.provider_company)}</span></td>
-        <td>${esc(b.origin)} → ${esc(b.destination)}<br><span class="small muted">${esc(b.cargo_description)}</span></td>
-        <td>${fmtDate(b.departure_date)}</td>
-        <td>${b.cbm} CBM<br><span class="small muted">${b.weight_kg} kg</span></td>
-        <td>${inr(b.amount_paise / 100)}${b.gateway_payment_id ? `<br><span class="small muted">${esc(b.gateway_payment_id)}</span>` : ''}</td>
-        <td><span class="pill ${esc(b.status)}">${esc(label(b.status))}</span></td>
-        <td class="row">
-          ${b.status === 'pending_payment' ? `<button data-pay="${b.id}">Pay now</button><button class="ghost" data-cancel="${b.id}">Cancel</button>` : ''}
-          <button class="secondary" data-chat="${b.provider_id}" data-container="${b.container_id}">Message</button>
-        </td></tr>`).join('')}
-      </tbody></table></div>` : '<p class="empty">No bookings yet. <a href="#/market">Find space</a></p>'}
+      <div class="stack medium"><h1>My bookings</h1>
+        ${now.map((b) => bookingCard(b)).join('') || '<div class="card empty">No upcoming bookings. <a href="#/market">Find a trip</a></div>'}
+        ${past.length ? `<h2>Past</h2>${past.map((b) => bookingCard(b)).join('')}` : ''}
       </div>`;
-    $app.onclick = async (e) => {
-      const p = e.target.closest('[data-pay]');
-      if (p) {
-        const b = list.find((x) => x.id === Number(p.dataset.pay));
-        await pay(b, { ...state.payment, orderId: b.gateway_order_id, amountPaise: b.amount_paise, currency: 'INR' }, b);
-      }
-      const c = e.target.closest('[data-cancel]');
-      if (c) { await api(`/api/bookings/${c.dataset.cancel}/cancel`, { method: 'POST' }); render(); }
-      const ch = e.target.closest('[data-chat]');
-      if (ch) startChat({ provider_id: Number(ch.dataset.chat), container_id: Number(ch.dataset.container) });
-    };
+    $app.onclick = onBookingClick;
+  }
+
+  // ---------- profiles and notifications ----------
+  async function user(id) {
+    const { profile: p, reviews } = await api(`/api/users/${Number(id)}/profile`);
+    $app.innerHTML = `
+      <div class="stack medium">
+        <div class="card"><div class="person"><span class="avatar big">${esc((p.company || p.name)[0])}</span><span><h1 style="margin:0">${esc(p.company || p.name)}</h1>${p.company ? `<span class="muted">${esc(p.name)}</span><br>` : ''}${stars(p)}</span></div>
+          <ul class="facts">
+            ${p.verified ? '<li>✓ Inspected and approved provider</li>' : ''}
+            <li>${p.trips} past trip${p.trips === 1 ? '' : 's'} on CargoSpace</li>
+            <li>Member since ${fmtDate(p.created_at)}</li>
+            ${p.modes ? `<li>${p.modes.split(',').map((x) => MODE_NAMES[x]).join(', ')}${p.city ? ` · ${esc(p.city)}, ${esc(p.state)}` : ''}</li>` : ''}
+            ${p.fleet_details ? `<li>${esc(p.fleet_details)}</li>` : ''}
+          </ul></div>
+        <div class="card"><h2>Ratings</h2>${reviews.length ? reviews.map((r) => `<div class="review"><b>${'★'.repeat(r.rating)}<span class="muted">${'★'.repeat(5 - r.rating)}</span></b> <span class="small muted">${esc(r.author || 'A former member')} · ${fmtDate(r.created_at)}</span>${r.comment ? `<p>${esc(r.comment)}</p>` : ''}</div>`).join('') : '<p class="muted">No ratings yet.</p>'}</div>
+      </div>`;
+  }
+
+  async function notifications() {
+    const { notifications: list } = await api('/api/notifications');
+    $app.innerHTML = `<div class="stack medium"><h1>Notifications</h1>${list.length ? `<div class="card notes">${list.map((n) => `<a href="${esc(n.link || '#/')}" class="${n.read_at ? '' : 'new'}">${esc(n.body)}<br><span class="small muted">${fmtDate(n.created_at)}, ${fmtTime(n.created_at)}</span></a>`).join('')}</div>` : '<div class="card empty">Nothing yet. Requests, answers and trip alerts appear here.</div>'}</div>`;
+    await api('/api/notifications/read', { method: 'POST' });
+    state.notes = 0; renderNav();
   }
 
   // ---------- provider ----------
@@ -477,65 +611,123 @@
       return;
     }
     const [{ containers }, { bookings: bks }] = await Promise.all([api('/api/provider/containers'), api('/api/provider/bookings')]);
+    const waiting = bks.filter((b) => b.status === 'pending');
+    const coming = bks.filter((b) => b.status === 'confirmed' && !b.left);
+    const past = bks.filter((b) => b.status === 'confirmed' && b.left);
+    const tripRow = (c) => `<a class="card trip" href="#/publish/${c.id}" data-edit="${c.id}">
+      <div class="row spread"><b>${esc(whenText(c))}</b><span class="pill ${c.status === 'open' ? 'approved' : ''}">${esc(c.status)}</span></div>
+      <ol class="line"><li>${esc(c.origin)}</li>${c.stops.length ? `<li class="off">${esc(c.stops.map((s) => s.place).join(', '))}</li>` : ''}<li>${esc(c.destination)}</li></ol>
+      <div class="small">${esc(c.code)} · <b>${c.available_cbm} of ${c.capacity_cbm} CBM free</b> · ${inr(c.price_per_cbm)} / CBM</div></a>`;
     $app.innerHTML = `
-      <div class="stack">
-        <div class="row spread"><h1 style="margin:0">My containers</h1><div class="row"><span class="live ${state.socket?.connected ? '' : 'off'}">Live</span><button id="add">+ List spare space</button></div></div>
-        <div class="card table-wrap">${containers.length ? `<table><thead><tr><th>Container</th><th>Route</th><th>Departs</th><th>Capacity</th><th>Free now</th><th>Price/CBM</th><th>Status</th><th></th></tr></thead><tbody>
-          ${containers.map((c) => `<tr>
-            <td><span class="pill ${esc(c.mode)}">${c.mode === 'ship' ? 'sea' : esc(c.mode)}</span><br>${esc(c.code)}<br><span class="small muted">${esc(c.container_type)}</span></td>
-            <td>${esc(c.origin)} → ${esc(c.destination)}</td><td>${fmtDate(c.departure_date)}</td>
-            <td>${c.capacity_cbm} CBM<br><span class="small muted">${c.capacity_kg} kg</span></td>
-            <td><b>${c.available_cbm} CBM</b><br><span class="small muted">${c.available_kg} kg · ${c.fill_pct}% full</span><br><span class="small muted">${c.booked_cbm} CBM booked by traders</span></td>
-            <td>${inr(c.price_per_cbm)}</td><td><span class="pill ${c.status === 'open' ? 'approved' : ''}">${esc(c.status)}</span></td>
-            <td><button class="secondary" data-edit="${c.id}">Edit</button></td></tr>`).join('')}</tbody></table>` : '<p class="empty">No containers yet. List your first partially filled container so traders can book the spare space.</p>'}</div>
-        <div class="card"><h2>Bookings received</h2>${bks.length ? `<div class="table-wrap"><table><thead><tr><th>Trader</th><th>Container</th><th>Cargo</th><th>Space</th><th>Amount</th><th>Status</th><th></th></tr></thead><tbody>
-          ${bks.map((b) => `<tr><td>${esc(b.trader_name)}<br><span class="small muted">${esc(b.trader_company || '')} ${esc(b.trader_phone || '')}</span></td>
-            <td>${esc(b.code)}<br><span class="small muted">${esc(b.origin)} → ${esc(b.destination)}</span></td><td>${esc(b.cargo_description)}</td>
-            <td>${b.cbm} CBM · ${b.weight_kg} kg</td><td>${inr(b.amount_paise / 100)}</td><td><span class="pill ${esc(b.status)}">${esc(label(b.status))}</span></td>
-            <td><button class="secondary" data-chat-trader="${b.trader_user_id}" data-container="${b.container_id}">Message</button></td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">No bookings yet.</p>'}</div>
+      <div class="stack medium">
+        <div class="row spread"><h1 style="margin:0">My trips</h1><a class="btn" id="add" href="#/publish">+ Publish a trip</a></div>
+        ${waiting.length ? `<h2>Requests to answer (${waiting.length})</h2>${waiting.map((b) => bookingCard(b, true)).join('')}` : ''}
+        ${coming.length ? `<h2>Confirmed bookings</h2>${coming.map((b) => bookingCard(b, true)).join('')}` : ''}
+        <h2>Published trips</h2>
+        ${containers.map(tripRow).join('') || '<div class="card empty">Publish your first trip so traders can ask for your spare space.</div>'}
+        ${past.length ? `<h2>Past bookings</h2>${past.map((b) => bookingCard(b, true)).join('')}` : ''}
       </div>`;
-    document.getElementById('add').onclick = () => containerForm();
-    $app.onclick = (e) => {
-      const ed = e.target.closest('[data-edit]'); if (ed) containerForm(containers.find((c) => c.id === Number(ed.dataset.edit)));
-      const ch = e.target.closest('[data-chat-trader]'); if (ch) startChat({ trader_id: Number(ch.dataset.chatTrader), container_id: Number(ch.dataset.container) });
-    };
+    $app.onclick = onBookingClick;
   }
 
-  function containerForm(c) {
+  // Publishing a trip, one short step at a time.
+  async function publish(id) {
+    if (!state.provider || state.user.provider_status !== 'approved') return go('#/provider');
+    let c = null;
+    if (id) {
+      c = (await api(`/api/containers/${Number(id)}`)).container;
+      if (c.provider_id !== state.user.id) return go('#/provider');
+    }
     const v = (k, d = '') => esc(c ? c[k] ?? d : d);
     const modes = (state.provider.modes || '').split(',');
-    const m = modal(`
-      <h2>${c ? 'Edit container' : 'List spare space'}</h2>
-      <form id="cf" class="stack"><div class="fields">
-        <label>Container / vehicle ID<input name="code" value="${v('code')}" required placeholder="e.g. MSKU1234567 or TN09AX4521"></label>
-        <label>Mode<select name="mode">${modes.map((x) => `<option value="${x}" ${c?.mode === x ? 'selected' : ''}>${x === 'ship' ? 'Sea' : x}</option>`).join('')}</select></label>
-        <label>Type<input name="container_type" value="${v('container_type')}" required list="ctypes" placeholder="20ft, 40ft HC, 32ft truck, ULD"></label>
-        <datalist id="ctypes"><option>20ft</option><option>40ft</option><option>40ft HC</option><option>Reefer 20ft</option><option>32ft MXL truck</option><option>Rail wagon (BLCA)</option><option>Air ULD (LD3)</option></datalist>
-        <label>Origin<input name="origin" value="${v('origin')}" required></label>
-        <label>Destination<input name="destination" value="${v('destination')}" required></label>
-        <label>Departure<input name="departure_date" type="date" value="${v('departure_date')}" min="${today()}" required></label>
-        <label>Arrival (est.)<input name="arrival_date" type="date" value="${v('arrival_date')}"></label>
-        <label>Total capacity (CBM)<input name="capacity_cbm" type="number" step="0.1" value="${v('capacity_cbm')}" required></label>
-        <label>Total capacity (kg)<input name="capacity_kg" type="number" step="1" value="${v('capacity_kg')}" required></label>
-        <label>Already filled (CBM)<input name="provider_used_cbm" type="number" step="0.1" value="${v('provider_used_cbm', 0)}"></label>
-        <label>Already filled (kg)<input name="provider_used_kg" type="number" step="1" value="${v('provider_used_kg', 0)}"></label>
-        <label>Price per CBM (₹)<input name="price_per_cbm" type="number" step="1" value="${v('price_per_cbm')}" required></label>
-        ${c ? `<label>Status<select name="status">${['open', 'closed', 'departed'].map((s) => `<option ${c.status === s ? 'selected' : ''}>${s}</option>`).join('')}</select></label>` : ''}
-        <label class="full">Notes for traders<input name="notes" value="${v('notes')}" placeholder="Cargo restrictions, cut-off time, CFS location"></label>
-      </div>
-      <p class="small muted">"Already filled" is space taken by your own or offline cargo. Online bookings are subtracted automatically.</p>
-      <p class="error"></p>
-      <div class="row"><button type="submit">${c ? 'Save' : 'Publish'}</button><button type="button" class="secondary" data-close>Cancel</button></div></form>`);
-    bindForm(m.querySelector('#cf'), async (d) => {
-      if (c) await api(`/api/provider/containers/${c.id}`, { method: 'PATCH', body: d });
-      else await api('/api/provider/containers', { body: d });
-      m.remove(); toast(c ? 'Saved' : 'Published. Traders can see it now.'); render();
+    const minDate = c && c.departure_date < today() ? c.departure_date : today();
+    const stopRow = (s = {}) => `<div class="stop row"><label>Stop<input data-stop="place" list="cities" value="${esc(s.place ?? '')}" maxlength="120" required autocomplete="off"></label><button type="button" class="ghost" data-del aria-label="Remove stop">✕</button></div>`;
+    $app.innerHTML = `
+      <div class="medium"><div class="card">
+        <h1>${c ? 'Edit trip' : 'Publish a trip'}</h1><div class="dots" id="dots"></div>
+        <form id="pf" class="stack" novalidate>${cityList}
+          <fieldset><legend>What is your route?</legend>
+            <label>Leaving from<input name="origin" list="cities" value="${v('origin')}" required maxlength="120" autocomplete="off"></label>
+            <div id="stops" class="stack">${(c?.stops || []).map(stopRow).join('')}</div>
+            <button type="button" class="secondary" id="add-stop">+ Add a stop on the way</button>
+            <label>Going to<input name="destination" list="cities" value="${v('destination')}" required maxlength="120" autocomplete="off"></label>
+            <p class="small muted">Stops help you fill more space. Traders can book just part of the way.</p>
+          </fieldset>
+          <fieldset><legend>When are you leaving?</legend>
+            <div class="fields"><label>Date<input name="departure_date" type="date" min="${minDate}" value="${v('departure_date')}" required></label>
+            <label>Time<input name="departure_time" type="time" value="${v('departure_time')}"></label>
+            <label>Arrival date (if known)<input name="arrival_date" type="date" value="${v('arrival_date')}"></label></div>
+          </fieldset>
+          <fieldset><legend>What space do you have?</legend>
+            <div class="fields">
+              <label>Transport<select name="mode">${modes.map((x) => `<option value="${x}" ${c?.mode === x ? 'selected' : ''}>${MODE_NAMES[x]}</option>`).join('')}</select></label>
+              <label>Vehicle or container type<input name="container_type" value="${v('container_type')}" required list="ctypes" maxlength="60" placeholder="e.g. 32ft MXL truck"></label>
+              <datalist id="ctypes"><option>14ft truck</option><option>20ft truck</option><option>32ft MXL truck</option><option>20ft container</option><option>40ft container</option><option>40ft HC container</option><option>Rail wagon (BLCA)</option><option>Air ULD (LD3)</option></datalist>
+              <label>Vehicle or container number<input name="code" value="${v('code')}" required maxlength="40" placeholder="e.g. TN09AX4521"></label>
+              <span></span>
+              <label>Total space (CBM)<input name="capacity_cbm" type="number" step="0.1" min="0.1" value="${v('capacity_cbm')}" required></label>
+              <label>Total weight (kg)<input name="capacity_kg" type="number" step="1" min="1" value="${v('capacity_kg')}" required></label>
+              <label>Already filled (CBM)<input name="provider_used_cbm" type="number" step="0.1" min="0" value="${v('provider_used_cbm', 0)}"></label>
+              <label>Already filled (kg)<input name="provider_used_kg" type="number" step="1" min="0" value="${v('provider_used_kg', 0)}"></label>
+              <label class="full">What can you carry?<input name="cargo_details" value="${v('cargo_details')}" maxlength="500" placeholder="e.g. Dry cartons only, no liquids"></label>
+            </div>
+          </fieldset>
+          <fieldset><legend>Price and contact</legend>
+            <p class="small muted">Set the price per CBM from <b id="p-from"></b> to each place. Traders pay you directly.</p>
+            <div id="prices" class="stack"></div>
+            <div class="fields">
+              <label>Driver or contact name<input name="driver_name" value="${v('driver_name')}" maxlength="120" required></label>
+              <label>Driver or contact phone<input name="driver_phone" value="${v('driver_phone')}" inputmode="tel" maxlength="20" required placeholder="10-digit mobile"></label>
+              <label class="full">Notes for traders<input name="notes" value="${v('notes')}" maxlength="500" placeholder="Pickup point, cut-off time"></label>
+              ${c ? `<label>Status<select name="status">${['open', 'closed', 'departed'].map((s) => `<option ${c.status === s ? 'selected' : ''}>${s}</option>`).join('')}</select></label>` : ''}
+            </div>
+            <label class="agree"><input type="checkbox" name="instant_book" value="1" ${c?.instant_book ? 'checked' : ''}><span><b>⚡ Instant booking.</b> Accept every booking that fits, without checking it first.</span></label>
+            <p class="small muted">The phone number is shown only to traders with a confirmed booking.</p>
+          </fieldset>
+          <p class="error"></p>
+          <div class="row"><button type="button" class="secondary" id="prev">Back</button><button type="button" id="next">Next</button><button type="submit" id="send">${c ? 'Save changes' : 'Publish trip'}</button></div>
+        </form></div></div>`;
+    const f = document.getElementById('pf');
+    const steps = [...f.querySelectorAll('fieldset')];
+    const stopsBox = document.getElementById('stops');
+    const places = () => [...stopsBox.querySelectorAll('[data-stop=place]')].map((x) => x.value.trim());
+    const typed = new Map((c?.stops || []).map((s) => [s.place, s.price_per_cbm])); // keeps prices when stepping back and forth
+    if (c) typed.set(c.destination, c.price_per_cbm);
+    let at = 0;
+    const show = () => {
+      steps.forEach((s, i) => { s.hidden = i !== at; });
+      document.getElementById('dots').innerHTML = steps.map((_, i) => `<i class="${i <= at ? 'on' : ''}"></i>`).join('');
+      document.getElementById('prev').hidden = at === 0;
+      document.getElementById('next').hidden = at === steps.length - 1;
+      document.getElementById('send').hidden = at !== steps.length - 1;
+      if (at === steps.length - 1) {
+        document.getElementById('p-from').textContent = f.origin.value;
+        document.getElementById('prices').innerHTML = [...places(), f.destination.value.trim()].map((p) => `<label class="price-row"><span>${esc(p)}</span><input data-price="${esc(p)}" type="number" min="1" step="1" value="${esc(typed.get(p) ?? '')}" placeholder="₹" required></label>`).join('');
+      }
+      scrollTo(0, 0);
+    };
+    const valid = () => { const bad = [...steps[at].querySelectorAll('input,select')].find((x) => !x.checkValidity()); bad?.reportValidity(); return !bad; };
+    const next = () => { if (valid()) { at += 1; show(); } };
+    document.getElementById('next').onclick = next;
+    document.getElementById('prev').onclick = () => { at -= 1; show(); };
+    document.getElementById('add-stop').onclick = () => { stopsBox.insertAdjacentHTML('beforeend', stopRow()); stopsBox.lastElementChild.querySelector('input').focus(); };
+    stopsBox.onclick = (e) => e.target.closest('[data-del]')?.closest('.stop').remove();
+    document.getElementById('prices').oninput = (e) => typed.set(e.target.dataset.price, e.target.value);
+    f.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.tagName === 'INPUT' && at < steps.length - 1) { e.preventDefault(); next(); } });
+    show();
+    bindForm(f, async (d) => {
+      if (!valid()) return;
+      const prices = [...f.querySelectorAll('[data-price]')].map((x) => x.value);
+      const body = { ...d, instant_book: d.instant_book ? 1 : 0, price_per_cbm: prices[prices.length - 1], stops: places().map((place, i) => ({ place, price_per_cbm: prices[i] })) };
+      if (c) await api(`/api/provider/containers/${c.id}`, { method: 'PATCH', body });
+      else await api('/api/provider/containers', { body });
+      toast(c ? 'Saved' : 'Published. Traders can find it now.'); go('#/provider');
     });
   }
 
   // ---------- admin ----------
   async function admin() {
-    const { providers, min_score: min } = await api('/api/admin/providers');
+    const [{ providers, min_score: min }, { reports }] = await Promise.all([api('/api/admin/providers'), api('/api/admin/reports')]);
     $app.innerHTML = `
       <div class="stack">
         <h1>Provider approvals</h1>
@@ -568,7 +760,27 @@
               </div>
             </div>
           </div>`).join('') : '<div class="card empty">No applications yet.</div>'}
+        <h1>Reports</h1>
+        <p class="muted">Review each report within 24 hours. Suspending a user logs them out and closes their listings.</p>
+        ${reports.length ? reports.map((r) => `
+          <div class="card">
+            <div class="row spread"><b>${esc(r.reported_name)}${r.reported_company ? ` · ${esc(r.reported_company)}` : ''}</b><span class="pill ${r.status === 'open' ? 'submitted' : ''}">${esc(r.status)}</span></div>
+            <p class="small"><b>${esc(label(r.reason))}</b>, reported by ${esc(r.reporter_name || 'a deleted user')} on ${fmtDate(r.created_at)}${r.container_code ? ` about ${esc(r.container_code)}` : ''}<br>${esc(r.details || '')}</p>
+            ${r.container_code ? `<p class="small muted">Listing text: ${esc([r.cargo_details, r.container_notes].filter(Boolean).join(' · ') || 'none')}</p>` : ''}
+            ${r.messages.length ? `<details class="small"><summary>Last ${r.messages.length} messages</summary>${r.messages.map((m) => `<div><b>${esc(m.sender)}:</b> ${esc(m.body)}</div>`).join('')}</details>` : ''}
+            <div class="row" style="margin-top:10px">${r.status === 'open' ? `<button class="secondary" data-resolve="${r.id}">Mark resolved</button>` : ''}
+              <button class="${r.suspended ? 'secondary' : 'danger'}" data-suspend="${r.reported_id}" data-to="${r.suspended ? '0' : '1'}">${r.suspended ? 'Lift suspension' : 'Suspend user'}</button></div>
+          </div>`).join('') : '<div class="card empty">No reports.</div>'}
       </div>`;
+    $app.onclick = async (e) => {
+      const rs = e.target.closest('[data-resolve]'); const su = e.target.closest('[data-suspend]');
+      if (!rs && !su) return;
+      try {
+        if (rs) await api(`/api/admin/reports/${rs.dataset.resolve}/resolve`, { method: 'POST' });
+        else await api(`/api/admin/users/${su.dataset.suspend}/suspend`, { body: { suspended: su.dataset.to === '1' } });
+        toast('Saved'); render();
+      } catch (ex) { toast(ex.message); }
+    };
     $app.querySelectorAll('form[data-act]').forEach((f) => {
       f.addEventListener('submit', async (e) => {
         e.preventDefault();
@@ -589,6 +801,60 @@
     } catch (e) { toast(e.message); }
   }
 
+  function reportUser(target, name) {
+    const reasons = { abuse: 'Abusive or offensive', spam: 'Spam', fraud: 'Fraud or scam', false_listing: 'False listing or details', illegal_goods: 'Illegal or dangerous goods', other: 'Something else' };
+    const m = modal(`<h2>Report ${esc(name)}</h2><form class="stack">
+      <label>What is wrong?<select name="reason">${Object.entries(reasons).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></label>
+      <label>Details (optional)<textarea name="details" rows="3" maxlength="1000"></textarea></label>
+      <p class="small muted">Our team reviews reports within 24 hours. ${target.conversation_id ? 'They can read the recent messages in this chat. ' : ''}The other person is not told who reported them.</p>
+      <p class="error"></p><div class="row"><button type="submit">Send report</button><button type="button" class="secondary" data-close>Cancel</button></div></form>`);
+    bindForm(m.querySelector('form'), async (d) => { await api('/api/reports', { body: { ...d, ...target } }); m.remove(); toast('Thank you. We will review this report.'); });
+  }
+
+  function blockUser(id, name) {
+    const m = modal(`<h2>Block ${esc(name)}?</h2><p>You will not see each other's listings or be able to message or book. You can undo this under Account.</p>
+      <div class="row"><button class="danger" id="bl-yes">Block</button><button class="secondary" data-close>Cancel</button></div>`);
+    m.querySelector('#bl-yes').onclick = async () => {
+      m.remove();
+      try { await api('/api/blocks', { body: { user_id: id } }); toast('Blocked'); } catch (e) { toast(e.message); }
+      render();
+    };
+  }
+
+  // ---------- account ----------
+  async function account() {
+    const u = state.user;
+    const { blocks } = await api('/api/blocks');
+    const alerts = u.role === 'trader' ? (await api('/api/alerts')).alerts : null;
+    $app.innerHTML = `
+      <div class="stack narrow">
+        <div class="card"><h1>Account</h1>
+          <p><b>${esc(u.name)}</b>${u.company ? `<br>${esc(u.company)}` : ''}<br><span class="muted">${esc(u.email)}${u.phone ? ` · ${esc(u.phone)}` : ''} · ${esc(u.role)}</span></p>
+          <button class="secondary" id="logout">Log out</button></div>
+        ${alerts ? `<div class="card"><h2>Trip alerts</h2>${alerts.length ? alerts.map((a) => `<div class="row spread"><span>${esc(a.origin)} → ${esc(a.destination)}${a.date ? ` · ${fmtDate(a.date)}` : ' · any day'}</span><button class="ghost" data-unalert="${a.id}">Delete</button></div>`).join('') : '<p class="muted small">Search a route, then choose Create alert.</p>'}</div>` : ''}
+        <div class="card"><h2>Blocked users</h2>${blocks.length ? blocks.map((b) => `<div class="row spread"><span>${esc(b.name)}${b.company ? ` · ${esc(b.company)}` : ''}</span><button class="ghost" data-unblock="${b.id}">Unblock</button></div>`).join('') : '<p class="muted small">You have not blocked anyone.</p>'}</div>
+        <div class="card"><h2>Help and legal</h2><p>${pageLink('/support', 'Support')} · ${pageLink('/privacy', 'Privacy policy')} · ${pageLink('/terms', 'Terms of use')}</p></div>
+        ${u.role === 'admin' ? '' : `<div class="card"><h2>Delete account</h2><p class="small muted">Removes your profile, listings, bookings and messages for good.</p><button class="danger" id="del">Delete my account</button></div>`}
+      </div>`;
+    document.getElementById('logout').onclick = logout;
+    $app.onclick = async (e) => {
+      const b = e.target.closest('[data-unblock]'); const al = e.target.closest('[data-unalert]');
+      if (!b && !al) return;
+      try { await api(b ? `/api/blocks/${b.dataset.unblock}` : `/api/alerts/${al.dataset.unalert}`, { method: 'DELETE' }); } catch (ex) { toast(ex.message); }
+      render();
+    };
+    const del = document.getElementById('del');
+    if (del) del.onclick = () => {
+      const m = modal(`<h2>Delete your account?</h2><p>This cannot be undone. Open bookings are cancelled and the other party is told.</p>
+        <form class="stack"><label>Enter your password to confirm<input name="password" type="password" required autocomplete="current-password"></label><p class="error"></p>
+        <div class="row"><button type="submit" class="danger">Delete for good</button><button type="button" class="secondary" data-close>Keep my account</button></div></form>`);
+      bindForm(m.querySelector('form'), async (d) => {
+        await api('/api/account/delete', { body: { email: u.email, password: d.password } });
+        m.remove(); await logout(); toast('Your account has been deleted.');
+      });
+    };
+  }
+
   async function chat(id) {
     const { conversations } = await api('/api/conversations');
     const active = id ? Number(id) : null;
@@ -600,11 +866,13 @@
         <div class="list">${conversations.length ? conversations.map((c) => `
           <a href="#/chat/${c.id}" class="${c.id === active ? 'active' : ''}"><div class="row spread"><b>${esc(other(c))}</b>${c.unread && c.id !== active ? `<span class="badge-dot">${c.unread}</span>` : ''}</div>
           <div class="small muted">${c.container_code ? `Re: ${esc(c.container_code)} · ` : ''}${esc((c.last_body || 'No messages yet').slice(0, 60))}</div></a>`).join('')
-          : `<p class="empty small">No conversations yet. ${state.user.role === 'trader' ? 'Use “Message provider” on any container.' : 'Message a trader from your bookings list.'}</p>`}</div>
+          : `<p class="empty small">No conversations yet. ${state.user.role === 'trader' ? 'Open a trip and choose Message provider.' : 'Message a trader from your bookings list.'}</p>`}</div>
         <div class="pane">${cur ? `
-          <div class="pane-head row spread"><div><a href="#/chat" class="small">← All</a> <b>${esc(other(cur))}</b>${cur.container_code ? `<div class="small muted">About container ${esc(cur.container_code)}</div>` : ''}</div></div>
+          <div class="pane-head row spread"><div><a href="#/chat" class="small">← All</a> <b>${esc(other(cur))}</b>${cur.container_code ? `<div class="small muted">About ${esc(cur.container_code)}</div>` : ''}</div>
+            <div class="row"><button class="ghost" id="rep">Report</button>${cur.blocked_by_me ? '' : '<button class="ghost" id="blk">Block</button>'}</div></div>
           <div class="msgs" id="msgs"></div><div class="typing" id="typing"></div>
-          <form class="composer" id="composer"><input name="body" placeholder="Type a message" autocomplete="off" required maxlength="2000"><button type="submit">Send</button></form>`
+          ${cur.blocked_by_me ? '<p class="composer small muted">You blocked this user. Unblock them under Account to chat again.</p>'
+            : '<form class="composer" id="composer"><input name="body" placeholder="Type a message" autocomplete="off" required maxlength="2000"><button type="submit">Send</button></form>'}`
           : '<div class="empty">Pick a conversation</div>'}</div>
       </div>`;
     if (!cur) return;
@@ -613,7 +881,12 @@
     box.innerHTML = messages.map(msgHtml).join('');
     box.scrollTop = box.scrollHeight;
     refreshUnread();
+    const otherId = state.user.role === 'trader' ? cur.provider_id : cur.trader_id;
+    document.getElementById('rep').onclick = () => reportUser({ user_id: otherId, conversation_id: cur.id }, other(cur));
+    const blk = document.getElementById('blk');
+    if (blk) blk.onclick = () => blockUser(otherId, other(cur));
     const form = document.getElementById('composer');
+    if (!form) return;
     let lastTyping = 0;
     form.body.addEventListener('input', () => {
       if (Date.now() - lastTyping > 1500) { lastTyping = Date.now(); state.socket?.emit('chat:typing', { conversationId: cur.id }); }
@@ -624,12 +897,12 @@
       if (!text) return;
       form.body.value = '';
       if (state.socket?.connected) {
-        state.socket.emit('chat:send', { conversationId: cur.id, body: text }, (r) => { if (!r.ok) toast(r.error); });
+        state.socket.emit('chat:send', { conversationId: cur.id, body: text }, (r) => { if (!r.ok) { toast(r.error); form.body.value ||= text; } });
       } else {
         api(`/api/conversations/${cur.id}/messages`, { body: { body: text } }).catch((ex) => toast(ex.message));
       }
     });
-    form.body.focus();
+    if (!native) form.body.focus(); // on a phone this would pop the keyboard up over the chat
   }
 
   const msgHtml = (m) => `<div class="msg ${m.sender_id === state.user.id ? 'me' : ''}" data-mid="${m.id}">${esc(m.body)}<time>${fmtTime(m.created_at)}</time></div>`;
@@ -652,6 +925,34 @@
   }
 
   // ---------- boot ----------
-  window.addEventListener('hashchange', render);
-  loadMe().then(render).catch((e) => { $app.innerHTML = `<p class="error">${esc(e.message)}</p>`; });
+  window.addEventListener('hashchange', () => { state.moves += 1; document.querySelectorAll('.modal-bg').forEach((m) => { if (!m.querySelector('#terms-form')) m.remove(); }); scrollTo(0, 0); render(); });
+  const showOnline = () => { document.getElementById('offline').hidden = navigator.onLine; };
+  window.addEventListener('offline', showOnline);
+
+  async function start() {
+    try { await loadMe(); await render(); } catch (e) {
+      $app.innerHTML = `<div class="card empty"><p>${esc(e.message)}</p><button id="retry">Try again</button></div>`;
+      document.getElementById('retry').onclick = start;
+    }
+  }
+  window.addEventListener('online', () => { showOnline(); if (document.getElementById('retry')) start(); });
+
+  native?.onBack(() => {
+    const open = document.querySelector('.modal-bg');
+    if (open) { if (!open.querySelector('#terms-form')) open.remove(); return true; }
+    if (location.hash.split('?')[0] === defaultHash()) return false; // on the first screen, Back leaves the app
+    if (['trip', 'user', 'publish'].includes(route().name) && state.moves > 1) history.back();
+    else go(route().name === 'chat' && route().args.length ? '#/chat' : defaultHash());
+    return true;
+  });
+  // Phones cut the live connection in the background, so catch up when the app is opened again.
+  native?.onResume(() => {
+    if (!state.user) return;
+    state.socket?.connect();
+    refreshUnread();
+    if (['market', 'trip', 'chat', 'bookings', 'provider'].includes(route().name) && !document.querySelector('.modal-bg') && !document.activeElement?.matches('input,textarea,select')) render();
+  });
+  const defaultHash = () => (state.user ? defaultRoute() : '#/');
+
+  (async () => { showOnline(); state.token = (await native?.loadToken()) || null; await start(); })();
 })();

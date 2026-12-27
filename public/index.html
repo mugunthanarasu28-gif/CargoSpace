@@ -2,9 +2,13 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>CargoSpace · Book spare container space</title>
+  <meta name="description" content="Find and book spare space in partially filled containers, trucks, wagons and air cargo.">
   <meta name="theme-color" content="#14213d">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icons/icon-192.png">
+  <link rel="apple-touch-icon" href="/icons/icon-192.png">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -15,7 +19,9 @@
       <div class="who" id="who"></div>
     </div>
   </header>
+  <div class="offline" id="offline" hidden>No internet connection. Showing what was last loaded.</div>
   <main id="app"><p class="muted">Loading…</p></main>
+  <script src="/config.js"></script>
   <script src="/socket.io/socket.io.js"></script>
   <script src="/app.js"></script>
 </body>

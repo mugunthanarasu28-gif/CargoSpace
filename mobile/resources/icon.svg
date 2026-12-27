@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <rect id="bg" width="1024" height="1024" fill="#14213d"/>
+  <!-- a container, part filled, with the free space highlighted -->
+  <g id="mark">
+    <rect x="212" y="352" width="600" height="320" rx="28" fill="none" stroke="#fff" stroke-width="40"/>
+    <g fill="#fff"><rect x="272" y="412" width="44" height="200" rx="8"/><rect x="344" y="412" width="44" height="200" rx="8"/><rect x="416" y="412" width="44" height="200" rx="8"/></g>
+    <rect x="496" y="412" width="256" height="200" rx="14" fill="#f2a541"/>
+  </g>
+</svg>
