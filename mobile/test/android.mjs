@@ -23,6 +23,16 @@ await page.click('button[type=submit]');
 await page.waitForSelector('[data-book]');
 await page.waitForSelector('.live:not(.off)'); // live updates are connected
 await shot('2-find-space');
+// Nothing important sits under the status bar or the gesture bar.
+const edge = await page.evaluate(() => {
+  const inset = (side) => { const d = document.createElement('div'); d.style.cssText = `position:fixed;height:env(safe-area-inset-${side},0px)`; document.body.append(d); const h = d.offsetHeight; d.remove(); return h; };
+  const tab = document.querySelector('nav.main a').getBoundingClientRect();
+  return { top: inset('top'), bottom: inset('bottom'), logo: document.querySelector('.logo').getBoundingClientRect().top, tabBottom: tab.bottom, height: innerHeight, screen: screen.height };
+});
+console.log('screen edges', edge);
+assert.ok(edge.logo >= edge.top, 'logo is below the status bar');
+assert.ok(edge.tabBottom <= edge.height - edge.bottom + 1, 'tabs are above the gesture bar');
+assert.ok(edge.top > 0 || edge.height < edge.screen, 'the status bar has its own space');
 
 await page.click('[data-book]');
 await page.fill('[name=cbm]', '2');
@@ -38,6 +48,12 @@ await page.click('[data-chat]');
 await page.tap('#composer input').catch(() => page.click('#composer input'));
 await pause(1500);
 await shot('5-chat-keyboard');
+const typing = await page.evaluate(() => ({ open: document.body.classList.contains('keyboard-open'), bottom: document.querySelector('#composer').getBoundingClientRect().bottom, visible: visualViewport.height, screen: screen.height }));
+console.log('typing', typing);
+if (typing.open) {
+  assert.ok(typing.visible < typing.screen * 0.8, 'the keyboard pushes the screen up');
+  assert.ok(typing.bottom <= typing.visible + 1, 'the message box stays above the keyboard');
+} else assert.fail('the keyboard did not open');
 await page.fill('#composer input', 'When do you load?');
 await page.click('#composer button');
 await page.waitForSelector('.msg.me');
