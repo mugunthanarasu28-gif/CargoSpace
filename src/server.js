@@ -7,10 +7,8 @@ const { Server } = require('socket.io');
 const bcrypt = require('bcryptjs');
 const { db, tx, seed } = require('./db');
 const { assessProvider, MIN_APPROVAL_SCORE } = require('./quality');
-const gateway = require('./payments');
 
 const PORT = Number(process.env.PORT || 3000);
-const HOLD_MINUTES = Number(process.env.HOLD_MINUTES || 15);
 const MODES = ['rail', 'road', 'ship', 'air'];
 
 seed();
@@ -18,20 +16,6 @@ seed();
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server);
-
-// Razorpay webhooks need the raw body for signature checks, so register before express.json().
-app.post('/api/webhooks/razorpay', express.raw({ type: '*/*' }), (req, res) => {
-  if (!gateway.verifyWebhook || !gateway.verifyWebhook(req.body, req.get('x-razorpay-signature'))) {
-    return res.status(400).json({ error: 'Invalid signature' });
-  }
-  const event = JSON.parse(req.body.toString('utf8'));
-  const payment = event?.payload?.payment?.entity;
-  if (['payment.captured', 'order.paid'].includes(event.event) && payment?.order_id) {
-    const b = db.prepare('SELECT * FROM bookings WHERE gateway_order_id = ?').get(payment.order_id);
-    if (b) confirmBooking(b, payment.id);
-  }
-  res.json({ ok: true });
-});
 
 app.use(express.json({ limit: '200kb' }));
 app.use(express.static(path.join(__dirname, '..', 'public')));
@@ -98,6 +82,11 @@ function password(v) {
   if (s.length < 6) throw new HttpError(400, 'Password must be at least 6 characters');
   return s;
 }
+function phone(v, label) {
+  const s = str(v, { required: true, max: 20, label });
+  if (!/^\+?[\d\s-]+$/.test(s) || !/^\d{10,15}$/.test(s.replace(/\D/g, ''))) throw new HttpError(400, `${label} must be a phone number with 10 to 15 digits`);
+  return s;
+}
 function emailFree(e) {
   if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(e)) throw new HttpError(409, 'An account with this email already exists');
 }
@@ -105,10 +94,9 @@ function emailFree(e) {
 // ---------- availability ----------
 const CONTAINER_SQL = `
 SELECT c.*, u.company AS provider_company, u.name AS provider_name, pp.modes AS provider_modes,
-  COALESCE((SELECT SUM(b.cbm) FROM bookings b WHERE b.container_id = c.id AND (b.status='confirmed'
-     OR (b.status='pending_payment' AND b.hold_expires_at > datetime('now')))),0) AS booked_cbm,
-  COALESCE((SELECT SUM(b.weight_kg) FROM bookings b WHERE b.container_id = c.id AND (b.status='confirmed'
-     OR (b.status='pending_payment' AND b.hold_expires_at > datetime('now')))),0) AS booked_kg,
+  COALESCE(c.driver_name, u.name) AS contact_name, COALESCE(c.driver_phone, u.phone) AS contact_phone,
+  COALESCE((SELECT SUM(b.cbm) FROM bookings b WHERE b.container_id = c.id AND b.status='confirmed'),0) AS booked_cbm,
+  COALESCE((SELECT SUM(b.weight_kg) FROM bookings b WHERE b.container_id = c.id AND b.status='confirmed'),0) AS booked_kg,
   (SELECT COUNT(*) FROM bookings b WHERE b.container_id = c.id AND b.status='confirmed') AS confirmed_bookings
 FROM containers c JOIN users u ON u.id = c.provider_id LEFT JOIN provider_profiles pp ON pp.user_id = u.id`;
 
@@ -125,9 +113,20 @@ function shapeContainer(c) {
 }
 const getContainer = (id) => shapeContainer(db.prepare(`${CONTAINER_SQL} WHERE c.id = ?`).get(id));
 
+// Driver contacts are for traders, admins and the provider who listed them, not for competing providers.
+const seesContacts = (u) => u.role === 'trader' || u.role === 'admin';
+function withoutContact(c) {
+  const { driver_name, driver_phone, contact_name, contact_phone, ...rest } = c; // eslint-disable-line no-unused-vars
+  return rest;
+}
+const containerFor = (u, c) => (seesContacts(u) || c.provider_id === u.id ? c : withoutContact(c));
+
 function broadcastContainer(id) {
   const c = getContainer(id);
-  if (c) io.to('market').emit('container:update', c);
+  if (!c) return;
+  const owner = `user:${c.provider_id}`;
+  io.to('market:contacts').to(owner).emit('container:update', c);
+  io.to('market').except(owner).emit('container:update', withoutContact(c));
 }
 
 // ---------- auth ----------
@@ -199,8 +198,8 @@ app.post('/api/auth/logout', (req, res) => {
 });
 
 app.get('/api/me', (req, res) => {
-  if (!req.user) return res.json({ user: null, payment: gateway.publicConfig() });
-  const out = { user: req.user, payment: gateway.publicConfig() };
+  if (!req.user) return res.json({ user: null });
+  const out = { user: req.user };
   if (req.user.role === 'provider') {
     const p = db.prepare('SELECT * FROM provider_profiles WHERE user_id = ?').get(req.user.id);
     out.provider = { ...p, quality_report: JSON.parse(p.quality_report || '[]'), min_score: MIN_APPROVAL_SCORE };
@@ -290,13 +289,13 @@ app.get('/api/containers', requireMarket, (req, res) => {
   let rows = db.prepare(`${CONTAINER_SQL} WHERE ${where.join(' AND ')} ORDER BY c.departure_date`).all(...params).map(shapeContainer);
   const minCbm = Number(req.query.min_cbm);
   if (minCbm > 0) rows = rows.filter((c) => c.available_cbm >= minCbm);
-  res.json({ containers: rows });
+  res.json({ containers: rows.map((c) => containerFor(req.user, c)) });
 });
 
 app.get('/api/containers/:id', requireMarket, (req, res) => {
   const c = getContainer(Number(req.params.id));
   if (!c) throw new HttpError(404, 'Container not found');
-  res.json({ container: c });
+  res.json({ container: containerFor(req.user, c) });
 });
 
 // ---------- provider: containers ----------
@@ -315,6 +314,9 @@ function containerFields(b) {
     provider_used_cbm: num(b.provider_used_cbm ?? 0, { min: 0, max: 10000, label: 'Already filled (CBM)' }),
     provider_used_kg: num(b.provider_used_kg ?? 0, { min: 0, max: 1e6, label: 'Already filled (kg)' }),
     price_per_cbm: num(b.price_per_cbm, { min: 1, max: 1e7, label: 'Price per CBM' }),
+    driver_name: str(b.driver_name, { required: true, label: 'Driver / contact name', max: 120 }),
+    driver_phone: phone(b.driver_phone, 'Driver / contact phone'),
+    cargo_details: str(b.cargo_details, { max: 500 }) || null,
     notes: str(b.notes, { max: 500 }) || null,
   };
   if (!/^\d{4}-\d{2}-\d{2}$/.test(f.departure_date)) throw new HttpError(400, 'Departure date must be YYYY-MM-DD');
@@ -328,9 +330,10 @@ app.get('/api/provider/containers', requireApprovedProvider, (req, res) => {
 
 app.post('/api/provider/containers', requireApprovedProvider, wrap(async (req, res) => {
   const f = containerFields(req.body || {});
-  const r = db.prepare(`INSERT INTO containers (provider_id,code,mode,container_type,origin,destination,departure_date,arrival_date,capacity_cbm,capacity_kg,provider_used_cbm,provider_used_kg,price_per_cbm,notes)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(req.user.id, f.code, f.mode, f.container_type, f.origin, f.destination, f.departure_date,
-    f.arrival_date, f.capacity_cbm, f.capacity_kg, f.provider_used_cbm, f.provider_used_kg, f.price_per_cbm, f.notes);
+  const r = db.prepare(`INSERT INTO containers (provider_id,code,mode,container_type,origin,destination,departure_date,arrival_date,capacity_cbm,capacity_kg,provider_used_cbm,provider_used_kg,price_per_cbm,notes,driver_name,driver_phone,cargo_details)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(req.user.id, f.code, f.mode, f.container_type, f.origin, f.destination, f.departure_date,
+    f.arrival_date, f.capacity_cbm, f.capacity_kg, f.provider_used_cbm, f.provider_used_kg, f.price_per_cbm, f.notes,
+    f.driver_name, f.driver_phone, f.cargo_details);
   const id = Number(r.lastInsertRowid);
   broadcastContainer(id);
   res.json({ container: getContainer(id) });
@@ -346,26 +349,29 @@ app.patch('/api/provider/containers/:id', requireApprovedProvider, wrap(async (r
   if (merged.provider_used_cbm + cur.booked_cbm > merged.capacity_cbm + 1e-9) throw new HttpError(409, `Traders have already booked ${cur.booked_cbm} CBM; capacity cannot drop below that`);
   if (merged.provider_used_kg + cur.booked_kg > merged.capacity_kg + 1e-9) throw new HttpError(409, `Traders have already booked ${cur.booked_kg} kg; capacity cannot drop below that`);
   db.prepare(`UPDATE containers SET code=?,mode=?,container_type=?,origin=?,destination=?,departure_date=?,arrival_date=?,capacity_cbm=?,capacity_kg=?,
-    provider_used_cbm=?,provider_used_kg=?,price_per_cbm=?,notes=?,status=?,updated_at=datetime('now') WHERE id=?`)
+    provider_used_cbm=?,provider_used_kg=?,price_per_cbm=?,notes=?,driver_name=?,driver_phone=?,cargo_details=?,status=?,updated_at=datetime('now') WHERE id=?`)
     .run(merged.code, merged.mode, merged.container_type, merged.origin, merged.destination, merged.departure_date, merged.arrival_date,
-      merged.capacity_cbm, merged.capacity_kg, merged.provider_used_cbm, merged.provider_used_kg, merged.price_per_cbm, merged.notes, status, id);
+      merged.capacity_cbm, merged.capacity_kg, merged.provider_used_cbm, merged.provider_used_kg, merged.price_per_cbm, merged.notes,
+      merged.driver_name, merged.driver_phone, merged.cargo_details, status, id);
   broadcastContainer(id);
   res.json({ container: getContainer(id) });
 }));
 
 app.get('/api/provider/bookings', requireApprovedProvider, (req, res) => {
-  res.json({ bookings: db.prepare(`SELECT b.*, c.code, c.origin, c.destination, c.departure_date, u.name AS trader_name, u.company AS trader_company, u.phone AS trader_phone, u.id AS trader_user_id
+  res.json({ bookings: db.prepare(`SELECT b.*, c.code, c.origin, c.destination, c.departure_date, u.name AS trader_name, u.company AS trader_company, COALESCE(b.contact_phone, u.phone) AS trader_phone, u.id AS trader_user_id
     FROM bookings b JOIN containers c ON c.id = b.container_id JOIN users u ON u.id = b.trader_id
-    WHERE c.provider_id = ? AND b.status IN ('confirmed','pending_payment') ORDER BY b.created_at DESC`).all(req.user.id) });
+    WHERE c.provider_id = ? AND b.status = 'confirmed' ORDER BY b.created_at DESC`).all(req.user.id) });
 });
 
-// ---------- bookings & payment ----------
+// ---------- bookings (no online payment: trader and provider settle directly) ----------
 app.post('/api/bookings', requireRole('trader'), wrap(async (req, res) => {
   const b = req.body || {};
   const containerId = Number(b.container_id);
   const cbm = num(b.cbm, { min: 0.1, max: 10000, label: 'Space (CBM)' });
   const kg = num(b.weight_kg, { min: 1, max: 1e6, label: 'Weight (kg)' });
   const desc = str(b.cargo_description, { required: true, label: 'Cargo description', max: 500 });
+
+  const contactPhone = phone(b.contact_phone || req.user.phone, 'Your phone number');
 
   const booking = tx(() => {
     const c = getContainer(containerId);
@@ -374,90 +380,34 @@ app.post('/api/bookings', requireRole('trader'), wrap(async (req, res) => {
     if (cbm > c.available_cbm) throw new HttpError(409, `Only ${c.available_cbm} CBM is available now`);
     if (kg > c.available_kg) throw new HttpError(409, `Only ${c.available_kg} kg of weight capacity is available now`);
     const amountPaise = Math.round(cbm * c.price_per_cbm * 100);
-    const r = db.prepare(`INSERT INTO bookings (container_id,trader_id,cbm,weight_kg,cargo_description,amount_paise,hold_expires_at,gateway)
-      VALUES (?,?,?,?,?,?,datetime('now', ?),?)`).run(containerId, req.user.id, cbm, kg, desc, amountPaise, `+${HOLD_MINUTES} minutes`, gateway.name);
+    const r = db.prepare(`INSERT INTO bookings (container_id,trader_id,cbm,weight_kg,cargo_description,contact_phone,amount_paise,status)
+      VALUES (?,?,?,?,?,?,?,'confirmed')`).run(containerId, req.user.id, cbm, kg, desc, contactPhone, amountPaise);
     return db.prepare('SELECT * FROM bookings WHERE id = ?').get(Number(r.lastInsertRowid));
   });
   broadcastContainer(containerId);
-
-  try {
-    const { orderId } = await gateway.createOrder({ amountPaise: booking.amount_paise, receipt: `bk_${booking.id}`, notes: { booking_id: String(booking.id) } });
-    db.prepare('UPDATE bookings SET gateway_order_id = ? WHERE id = ?').run(orderId, booking.id);
-    res.json({ booking: { ...booking, gateway_order_id: orderId }, payment: { ...gateway.publicConfig(), orderId, amountPaise: booking.amount_paise, currency: 'INR' } });
-  } catch (e) {
-    db.prepare(`UPDATE bookings SET status='cancelled' WHERE id = ?`).run(booking.id);
-    broadcastContainer(containerId);
-    throw new HttpError(502, `Could not start payment: ${e.message}`);
-  }
+  const c = getContainer(containerId);
+  io.to(`user:${c.provider_id}`).emit('booking:new', { bookingId: booking.id });
+  res.json({ booking, contact: { name: c.contact_name, phone: c.contact_phone, company: c.provider_company } });
 }));
 
-function myBooking(req) {
-  const b = db.prepare('SELECT * FROM bookings WHERE id = ? AND trader_id = ?').get(Number(req.params.id), req.user.id);
-  if (!b) throw new HttpError(404, 'Booking not found');
-  return b;
-}
-
-// Marks a booking paid. If the hold already lapsed, confirm only if the space is still free.
-function confirmBooking(b, paymentId) {
-  const result = tx(() => {
-    const cur = db.prepare('SELECT * FROM bookings WHERE id = ?').get(b.id);
-    if (cur.status === 'confirmed') return { ok: true, already: true };
-    if (cur.status === 'expired' || cur.status === 'cancelled') {
-      const c = getContainer(cur.container_id);
-      if (cur.cbm > c.available_cbm || cur.weight_kg > c.available_kg) {
-        db.prepare('UPDATE bookings SET gateway_payment_id=? WHERE id=?').run(paymentId, cur.id);
-        return { ok: false, message: 'Your hold expired and the space was taken. The payment will be refunded.' };
-      }
-    }
-    db.prepare(`UPDATE bookings SET status='confirmed', gateway_payment_id=?, paid_at=datetime('now') WHERE id=?`).run(paymentId, cur.id);
-    return { ok: true };
-  });
-  broadcastContainer(b.container_id);
-  if (result.ok) {
-    const c = db.prepare('SELECT provider_id FROM containers WHERE id = ?').get(b.container_id);
-    io.to(`user:${c.provider_id}`).emit('booking:new', { bookingId: b.id });
-    io.to(`user:${b.trader_id}`).emit('booking:update', { bookingId: b.id });
-  }
-  return result;
-}
-
-app.post('/api/bookings/:id/verify', requireRole('trader'), wrap(async (req, res) => {
-  const b = myBooking(req);
-  const { paymentId, signature } = req.body || {};
-  if (!gateway.verifyPayment({ orderId: b.gateway_order_id, paymentId, signature })) throw new HttpError(400, 'Payment could not be verified');
-  const r = confirmBooking(b, paymentId);
-  if (!r.ok) throw new HttpError(409, r.message);
-  res.json({ ok: true, booking: db.prepare('SELECT * FROM bookings WHERE id = ?').get(b.id) });
-}));
-
-// Development-only stand-in for the gateway's checkout popup.
-app.post('/api/bookings/:id/mock-pay', requireRole('trader'), wrap(async (req, res) => {
-  if (gateway.name !== 'mock') throw new HttpError(404, 'Not available');
-  const b = myBooking(req);
-  res.json(gateway.simulatePayment(b.gateway_order_id));
-}));
-
-app.post('/api/bookings/:id/cancel', requireRole('trader'), wrap(async (req, res) => {
-  const b = myBooking(req);
-  if (b.status !== 'pending_payment') throw new HttpError(409, 'Only unpaid bookings can be cancelled here; message the provider for paid ones');
+// Either side can cancel a reservation, which frees the space again.
+app.post('/api/bookings/:id/cancel', requireRole('trader', 'provider'), wrap(async (req, res) => {
+  const b = db.prepare(`SELECT b.*, c.provider_id, c.code FROM bookings b JOIN containers c ON c.id = b.container_id WHERE b.id = ?`).get(Number(req.params.id));
+  if (!b || ![b.trader_id, b.provider_id].includes(req.user.id)) throw new HttpError(404, 'Booking not found');
+  if (b.status !== 'confirmed') throw new HttpError(409, 'This booking is already cancelled');
   db.prepare(`UPDATE bookings SET status='cancelled' WHERE id=?`).run(b.id);
   broadcastContainer(b.container_id);
+  const other = req.user.id === b.trader_id ? b.provider_id : b.trader_id;
+  io.to(`user:${other}`).emit('booking:cancelled', { bookingId: b.id, code: b.code });
   res.json({ ok: true });
 }));
 
 app.get('/api/bookings', requireRole('trader'), (req, res) => {
-  res.json({ bookings: db.prepare(`SELECT b.*, c.code, c.mode, c.container_type, c.origin, c.destination, c.departure_date, c.provider_id, u.company AS provider_company
+  res.json({ bookings: db.prepare(`SELECT b.*, c.code, c.mode, c.container_type, c.origin, c.destination, c.departure_date, c.provider_id, c.cargo_details, u.company AS provider_company,
+      COALESCE(c.driver_name, u.name) AS contact_name, COALESCE(c.driver_phone, u.phone) AS provider_phone
     FROM bookings b JOIN containers c ON c.id = b.container_id JOIN users u ON u.id = c.provider_id
     WHERE b.trader_id = ? ORDER BY b.created_at DESC`).all(req.user.id) });
 });
-
-// Release holds whose payment window has passed.
-setInterval(() => {
-  const lapsed = db.prepare(`SELECT id, container_id FROM bookings WHERE status='pending_payment' AND hold_expires_at <= datetime('now')`).all();
-  if (!lapsed.length) return;
-  db.prepare(`UPDATE bookings SET status='expired' WHERE status='pending_payment' AND hold_expires_at <= datetime('now')`).run();
-  new Set(lapsed.map((l) => l.container_id)).forEach(broadcastContainer);
-}, 20000).unref();
 
 // ---------- chat ----------
 function convoFor(user, id) {
@@ -524,7 +474,7 @@ io.use((socket, next) => {
 io.on('connection', (socket) => {
   const u = socket.user;
   socket.join(`user:${u.id}`);
-  if (canSeeMarket(u)) socket.join('market');
+  if (canSeeMarket(u)) socket.join(seesContacts(u) ? 'market:contacts' : 'market');
   if (u.role === 'admin') socket.join('admins');
   socket.on('chat:send', (data, ack) => {
     try { ack?.({ ok: true, message: sendMessage(u, data?.conversationId, data?.body) }); } catch (e) { ack?.({ ok: false, error: e.message }); }

@@ -73,6 +73,9 @@ CREATE TABLE IF NOT EXISTS containers (
   provider_used_cbm REAL NOT NULL DEFAULT 0,  -- space already filled by the provider's own/offline cargo
   provider_used_kg REAL NOT NULL DEFAULT 0,
   price_per_cbm REAL NOT NULL,    -- INR
+  driver_name TEXT,               -- driver or contact person for this trip
+  driver_phone TEXT,
+  cargo_details TEXT,             -- what is on board / what can be added
   notes TEXT,
   status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','closed','departed')),
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -86,15 +89,10 @@ CREATE TABLE IF NOT EXISTS bookings (
   cbm REAL NOT NULL,
   weight_kg REAL NOT NULL,
   cargo_description TEXT NOT NULL,
-  amount_paise INTEGER NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending_payment'
-    CHECK (status IN ('pending_payment','confirmed','expired','cancelled')),
-  hold_expires_at TEXT,           -- space is held while payment is pending
-  gateway TEXT,
-  gateway_order_id TEXT,
-  gateway_payment_id TEXT,
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  paid_at TEXT
+  contact_phone TEXT,             -- number the provider should call about this cargo
+  amount_paise INTEGER NOT NULL,  -- estimate only; trader and provider settle directly
+  status TEXT NOT NULL DEFAULT 'confirmed' CHECK (status IN ('confirmed','cancelled')),
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS conversations (
@@ -116,6 +114,15 @@ CREATE TABLE IF NOT EXISTS messages (
   read_at TEXT
 );
 `);
+
+// Upgrade databases created by v1, which had online payment and no driver details.
+function addColumn(table, column) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
+  if (!cols.includes(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
+}
+['driver_name', 'driver_phone', 'cargo_details'].forEach((c) => addColumn('containers', c));
+addColumn('bookings', 'contact_phone');
+db.exec("UPDATE bookings SET status='cancelled' WHERE status IN ('pending_payment','expired')");
 
 function tx(fn) {
   db.exec('BEGIN IMMEDIATE');
@@ -146,11 +153,11 @@ function seed() {
   db.prepare(`INSERT INTO provider_profiles (user_id,legal_name,gstin,pan,modes,address,city,state,pincode,fleet_details,years_in_operation,licence_no,status,quality_score,inspection_date,inspector,inspection_notes,inspection_passed,decision_note,decided_at)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'approved',92,date('now','-3 day'),'Demo Inspector','Yard and fleet verified.',1,'Approved after inspection',datetime('now','-2 day'))`)
     .run(pid, 'Coastal Freight Lines Pvt Ltd', '33ABCDE1234F1Z5', 'ABCDE1234F', 'road,ship', '12 Harbour Road', 'Chennai', 'Tamil Nadu', '600001', '12 trucks (32ft), NVOCC with 40 TEU/month', 8, 'MTO/DGS/1234/2018');
-  const add = db.prepare(`INSERT INTO containers (provider_id,code,mode,container_type,origin,destination,departure_date,arrival_date,capacity_cbm,capacity_kg,provider_used_cbm,provider_used_kg,price_per_cbm,notes)
-    VALUES (?,?,?,?,?,?,date('now',?),date('now',?),?,?,?,?,?,?)`);
-  add.run(pid, 'CFLU4021337', 'ship', '40ft HC', 'Chennai Port', 'Jebel Ali, Dubai', '+5 day', '+16 day', 76, 26500, 41, 14000, 4200, 'LCL, general cargo only');
-  add.run(pid, 'CFLU2009981', 'ship', '20ft', 'Chennai Port', 'Port Klang, Malaysia', '+8 day', '+15 day', 33, 21700, 20, 9000, 3800, null);
-  add.run(pid, 'TN09-AX-4521', 'road', '32ft MXL truck', 'Tiruppur', 'JNPT, Mumbai', '+2 day', '+5 day', 60, 9000, 25, 4000, 1100, 'Textiles preferred');
+  const add = db.prepare(`INSERT INTO containers (provider_id,code,mode,container_type,origin,destination,departure_date,arrival_date,capacity_cbm,capacity_kg,provider_used_cbm,provider_used_kg,price_per_cbm,notes,driver_name,driver_phone,cargo_details)
+    VALUES (?,?,?,?,?,?,date('now',?),date('now',?),?,?,?,?,?,?,?,?,?)`);
+  add.run(pid, 'CFLU4021337', 'ship', '40ft HC', 'Chennai Port', 'Jebel Ali, Dubai', '+5 day', '+16 day', 76, 26500, 41, 14000, 4200, 'LCL, general cargo only', 'Joseph Mathew', '9876501234', 'Garments and leather goods on board. No liquids or hazardous cargo.');
+  add.run(pid, 'CFLU2009981', 'ship', '20ft', 'Chennai Port', 'Port Klang, Malaysia', '+8 day', '+15 day', 33, 21700, 20, 9000, 3800, null, 'Joseph Mathew', '9876501234', 'Machine parts on board. Palletised cargo preferred.');
+  add.run(pid, 'TN09-AX-4521', 'road', '32ft MXL truck', 'Tiruppur', 'JNPT, Mumbai', '+2 day', '+5 day', 60, 9000, 25, 4000, 1100, 'Textiles preferred', 'Murugan S', '9876505678', 'Knitwear cartons on board. Dry cartons only.');
   const t = db.prepare(`INSERT INTO users (role,name,email,phone,password_hash,company,trader_type) VALUES ('trader','Anita Shah','trader@demo.in','9123456780',?,'Shah Handicrafts','exporter')`).run(pw);
   console.log('Seeded demo provider (provider@demo.in / demo123) and trader (trader@demo.in / demo123)');
   return { pid, tid: Number(t.lastInsertRowid) };

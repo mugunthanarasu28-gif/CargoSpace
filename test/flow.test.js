@@ -1,4 +1,4 @@
-// End-to-end API test: provider application -> inspection -> approval -> listing -> trader booking -> payment -> chat.
+// End-to-end API test: provider application -> inspection -> approval -> listing -> trader booking -> contact details -> chat.
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
 const { spawn } = require('node:child_process');
@@ -32,7 +32,7 @@ function client() {
 before(async () => {
   proc = spawn(process.execPath, ['--no-warnings', 'src/server.js'], {
     cwd: path.join(__dirname, '..'),
-    env: { ...process.env, PORT: String(PORT), DB_PATH: path.join(tmp, 't.db'), PAYMENT_GATEWAY: 'mock', SEED_DEMO: '0', ADMIN_PASSWORD: 'adminpw' },
+    env: { ...process.env, PORT: String(PORT), DB_PATH: path.join(tmp, 't.db'), SEED_DEMO: '0', ADMIN_PASSWORD: 'adminpw' },
     stdio: 'pipe',
   });
   await new Promise((res, rej) => {
@@ -78,7 +78,8 @@ test('full booking flow', async () => {
   r = await prov('/api/auth/login', { email: 'p@x.in', password: 'secret1' });
   const dep = new Date(Date.now() + 5 * 864e5).toISOString().slice(0, 10);
   r = await prov('/api/provider/containers', { code: 'tn01ab1234', mode: 'road', container_type: '32ft', origin: 'Chennai', destination: 'Mumbai',
-    departure_date: dep, capacity_cbm: 60, capacity_kg: 9000, provider_used_cbm: 20, provider_used_kg: 3000, price_per_cbm: 1000 });
+    departure_date: dep, capacity_cbm: 60, capacity_kg: 9000, provider_used_cbm: 20, provider_used_kg: 3000, price_per_cbm: 1000,
+    driver_name: 'Murugan', driver_phone: '98765 05678', cargo_details: 'Cartons only' });
   assert.equal(r.status, 200);
   const cid = r.container.id;
   assert.equal(r.container.available_cbm, 40);
@@ -94,24 +95,24 @@ test('full booking flow', async () => {
   const updated = new Promise((res) => sock.on('container:update', (c) => c.id === cid && res(c)));
 
   r = await trader('/api/bookings', { container_id: cid, cbm: 30, weight_kg: 2000, cargo_description: 'Garments' });
+  assert.equal(r.status, 400, 'a phone number is needed so the provider can call');
+  r = await trader('/api/bookings', { container_id: cid, cbm: 30, weight_kg: 2000, cargo_description: 'Garments', contact_phone: '9123456780' });
   assert.equal(r.status, 200);
   assert.equal(r.booking.amount_paise, 30 * 1000 * 100);
+  assert.equal(r.booking.status, 'confirmed', 'reserved without payment');
+  assert.deepEqual(r.contact, { name: 'Murugan', phone: '98765 05678', company: 'P Logistics' });
   const bid = r.booking.id;
   const live = await updated;
-  assert.equal(live.available_cbm, 10, 'hold reduces availability in real time');
+  assert.equal(live.available_cbm, 10, 'booking reduces availability in real time');
+  assert.equal(live.contact_phone, '98765 05678', 'traders see the driver phone live');
 
-  r = await trader2('/api/bookings', { container_id: cid, cbm: 15, weight_kg: 100, cargo_description: 'Spices' });
+  r = await trader2('/api/bookings', { container_id: cid, cbm: 15, weight_kg: 100, cargo_description: 'Spices', contact_phone: '9123456781' });
   assert.equal(r.status, 409, 'cannot overbook');
-
-  // Forged payment is rejected; simulated gateway payment confirms.
-  r = await trader(`/api/bookings/${bid}/verify`, { paymentId: 'x', signature: 'y' });
-  assert.equal(r.status, 400);
-  const sim = await trader(`/api/bookings/${bid}/mock-pay`, {});
-  r = await trader(`/api/bookings/${bid}/verify`, sim);
-  assert.equal(r.booking.status, 'confirmed');
 
   r = await prov('/api/provider/bookings');
   assert.equal(r.bookings.length, 1);
+  assert.equal(r.bookings[0].trader_phone, '9123456780');
+  assert.equal(r.bookings[0].cargo_description, 'Garments');
   r = await prov(`/api/provider/containers/${cid}`, { capacity_cbm: 40 }, 'PATCH');
   assert.equal(r.status, 409, 'provider cannot shrink below booked space');
 
@@ -130,5 +131,45 @@ test('full booking flow', async () => {
   r = await prov('/api/conversations');
   assert.equal(r.conversations[0].unread, 1);
 
+  // Only the two parties can cancel, and cancelling frees the space.
+  r = await trader2(`/api/bookings/${bid}/cancel`, {});
+  assert.equal(r.status, 404);
+  const told = new Promise((res) => tsock.on('booking:cancelled', res));
+  r = await prov(`/api/bookings/${bid}/cancel`, {});
+  assert.equal(r.status, 200);
+  assert.equal((await told).bookingId, bid);
+  r = await trader2(`/api/containers/${cid}`);
+  assert.equal(r.container.available_cbm, 40);
+
   [sock, tsock, psock].forEach((s) => s.close());
+});
+
+test('driver contacts are hidden from competing providers', async () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const rival = client(); const trader = client(); const owner = client();
+  let r = await rival('/api/auth/apply-provider', { name: 'R', email: 'r@x.in', password: 'secret1', legal_name: 'Rival', modes: ['road'] });
+  assert.equal(r.status, 200);
+  const db = new DatabaseSync(path.join(tmp, 't.db'));
+  db.exec("UPDATE provider_profiles SET status='approved' WHERE legal_name='Rival'");
+  db.close();
+
+  r = await rival('/api/containers');
+  assert.equal(r.containers.length, 1);
+  const rivalView = r.containers[0];
+  for (const k of ['driver_name', 'driver_phone', 'contact_name', 'contact_phone']) assert.ok(!(k in rivalView), `${k} hidden`);
+  await trader('/api/auth/login', { email: 't@x.in', password: 'secret1' });
+  r = await trader('/api/containers');
+  assert.equal(r.containers[0].contact_phone, '98765 05678');
+
+  // Live updates follow the same rule.
+  const sock = io(BASE, { extraHeaders: { cookie: rival.cookie() }, transports: ['websocket'] });
+  await new Promise((res) => sock.on('connect', res));
+  const update = new Promise((res) => sock.on('container:update', res));
+  await owner('/api/auth/login', { email: 'p@x.in', password: 'secret1' });
+  r = await owner(`/api/provider/containers/${rivalView.id}`, { driver_phone: '123' }, 'PATCH');
+  assert.equal(r.status, 400, 'bad phone rejected');
+  r = await owner(`/api/provider/containers/${rivalView.id}`, { driver_phone: '9000000001' }, 'PATCH');
+  assert.equal(r.container.contact_phone, '9000000001');
+  assert.ok(!('contact_phone' in (await update)));
+  sock.close();
 });
