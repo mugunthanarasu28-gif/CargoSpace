@@ -21,7 +21,7 @@ module.exports = function pages(app) {
 <li><b>Account details:</b> name, email, phone number, company, trader type and a scrambled (hashed) password.</li>
 <li><b>Provider applications:</b> legal name, GSTIN, PAN, address, licence number, fleet details, website, and inspection results.</li>
 <li><b>Listings and bookings:</b> trip, container and cargo details, driver or contact name and phone number, space booked and your contact number.</li>
-<li><b>Messages</b> you send in the app, and reports you make about other users.</li>
+<li><b>Messages</b> you send in the app, reports you make about other users, ratings you give, and trip alerts you create.</li>
 <li><b>Technical data:</b> your IP address is used briefly to limit repeated login attempts. Our hosting company may keep short-term server logs.</li>
 </ul>
 <p>We do not collect your location, contacts or photos, and the app has no advertising or tracking.</p>
@@ -29,14 +29,14 @@ module.exports = function pages(app) {
 <p>To run your account, check providers before approval, show available space, connect traders with providers, and deal with abuse and support requests.</p>
 <h2>Who can see it</h2>
 <ul>
-<li>Registered traders see each listing's driver or contact name and phone number. Other providers do not.</li>
-<li>When you book, the provider sees your name, company, phone number and cargo details.</li>
+<li>Registered traders see each trip's driver or contact name. The phone number is shown only to traders with a confirmed booking. Other providers see neither.</li>
+<li>When you ask for space, the provider sees your name, company, ratings and cargo details. They see your phone number once the booking is confirmed.</li>
 <li>Our administrators can see provider applications, listings and reports. If a chat is reported, they can see its recent messages.</li>
 <li>Our hosting company stores the data for us and must protect it. We do not sell your data.</li>
 </ul>
 <p>If you list a driver, make sure they agree to their name and number being shown.</p>
 <h2>How long we keep it, and deleting it</h2>
-<p>We keep your data while you have an account. You can delete the account at any time in the app under Account, or on the <a href="/delete-account">account deletion page</a>. This removes your profile, listings, bookings and messages from the live service straight away. Backups held by our hosting company expire on its normal schedule.</p>
+<p>We keep your data while you have an account. You can delete the account at any time in the app under Account, or on the <a href="/delete-account">account deletion page</a>. This removes your profile, listings, bookings and messages from the live service straight away. Ratings you gave others stay, without your name. Backups held by our hosting company expire on its normal schedule.</p>
 <h2>Your choices</h2>
 <p>You can ask to see, correct or delete your data, withdraw consent, or raise a complaint by writing to ${contact}.</p>
 <h2>Children</h2><p>CargoSpace is for businesses and is not meant for anyone under 18.</p>`;

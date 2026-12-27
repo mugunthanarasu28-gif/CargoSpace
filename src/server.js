@@ -8,6 +8,8 @@ const bcrypt = require('bcryptjs');
 const { db, tx, seed } = require('./db');
 const { isAbusive } = require('./moderation');
 const rateLimit = require('./ratelimit');
+const { placeMatches } = require('./places');
+const { today, hasLeft, isDate, niceDate } = require('./clock');
 const { assessProvider, MIN_APPROVAL_SCORE } = require('./quality');
 
 const PORT = Number(process.env.PORT || 3000);
@@ -51,7 +53,7 @@ function parseCookies(header) {
   const out = {};
   (header || '').split(';').forEach((p) => {
     const i = p.indexOf('=');
-    if (i > 0) out[p.slice(0, i).trim()] = decodeURIComponent(p.slice(i + 1).trim());
+    if (i > 0) { try { out[p.slice(0, i).trim()] = decodeURIComponent(p.slice(i + 1).trim()); } catch { /* not one of ours */ } }
   });
   return out;
 }
@@ -133,33 +135,82 @@ const authLimit = rateLimit({ windowMs: 15 * 60 * 1000, max: Number(process.env.
 
 // ---------- availability ----------
 const CONTAINER_SQL = `
-SELECT c.*, u.company AS provider_company, u.name AS provider_name, pp.modes AS provider_modes,
-  COALESCE(c.driver_name, u.name) AS contact_name, COALESCE(c.driver_phone, u.phone) AS contact_phone,
-  COALESCE((SELECT SUM(b.cbm) FROM bookings b WHERE b.container_id = c.id AND b.status='confirmed'),0) AS booked_cbm,
-  COALESCE((SELECT SUM(b.weight_kg) FROM bookings b WHERE b.container_id = c.id AND b.status='confirmed'),0) AS booked_kg,
-  (SELECT COUNT(*) FROM bookings b WHERE b.container_id = c.id AND b.status='confirmed') AS confirmed_bookings
+SELECT c.*, u.company AS provider_company, u.name AS provider_name, pp.status AS provider_status,
+  COALESCE(c.driver_name, u.name) AS contact_name, COALESCE(c.driver_phone, u.phone) AS contact_phone
 FROM containers c JOIN users u ON u.id = c.provider_id LEFT JOIN provider_profiles pp ON pp.user_id = u.id`;
+const stopsOf = db.prepare('SELECT place, price_per_cbm FROM stops WHERE container_id=? ORDER BY pos');
+const loadsOf = db.prepare("SELECT from_pos, to_pos, cbm, weight_kg FROM bookings WHERE container_id=? AND status='confirmed'");
 
+// Adds the route and the space left. Cargo can get on and off at stops, so space is worked out for each leg between them.
 function shapeContainer(c) {
   if (!c) return null;
-  const usedCbm = c.provider_used_cbm + c.booked_cbm;
-  const usedKg = c.provider_used_kg + c.booked_kg;
+  const stops = stopsOf.all(c.id);
+  const points = [{ place: c.origin, price: 0 }, ...stops.map((s) => ({ place: s.place, price: s.price_per_cbm })), { place: c.destination, price: c.price_per_cbm }];
+  const legs = Array.from({ length: points.length - 1 }, () => ({ cbm: 0, kg: 0 }));
+  for (const b of loadsOf.all(c.id)) {
+    for (let k = b.from_pos; k < (b.to_pos ?? legs.length); k += 1) { legs[k].cbm += b.cbm; legs[k].kg += b.weight_kg; }
+  }
+  const out = { ...c, stops, points, legs, booked_cbm: Math.max(...legs.map((l) => l.cbm)), booked_kg: Math.max(...legs.map((l) => l.kg)) };
+  const whole = segment(out, 0, legs.length);
   return {
-    ...c,
-    available_cbm: Math.max(0, +(c.capacity_cbm - usedCbm).toFixed(2)),
-    available_kg: Math.max(0, +(c.capacity_kg - usedKg).toFixed(1)),
-    fill_pct: Math.min(100, Math.round((usedCbm / c.capacity_cbm) * 100)),
+    ...out,
+    available_cbm: whole.available_cbm,
+    available_kg: whole.available_kg,
+    fill_pct: Math.min(100, Math.round(((c.capacity_cbm - whole.available_cbm) / c.capacity_cbm) * 100)),
   };
 }
 const getContainer = (id) => shapeContainer(db.prepare(`${CONTAINER_SQL} WHERE c.id = ?`).get(id));
 
-// Driver contacts are for traders, admins and the provider who listed them, not for competing providers.
-const seesContacts = (u) => u.role === 'trader' || u.role === 'admin';
-function withoutContact(c) {
-  const { driver_name, driver_phone, contact_name, contact_phone, ...rest } = c; // eslint-disable-line no-unused-vars
+// Price and free space for one part of a trip. The fullest leg on the way decides what fits.
+function segment(c, from, to) {
+  const part = c.legs.slice(from, to);
+  return {
+    from_pos: from,
+    to_pos: to,
+    from: c.points[from].place,
+    to: c.points[to].place,
+    price_per_cbm: +(c.points[to].price - c.points[from].price).toFixed(2),
+    available_cbm: Math.max(0, +(c.capacity_cbm - c.provider_used_cbm - Math.max(...part.map((l) => l.cbm))).toFixed(2)),
+    available_kg: Math.max(0, +(c.capacity_kg - c.provider_used_kg - Math.max(...part.map((l) => l.kg))).toFixed(1)),
+  };
+}
+
+// The part of a trip that fits a search, or null. "Bengaluru to Pune" matches a Tiruppur to Mumbai truck that stops at both.
+function matchRoute(c, origin, destination) {
+  const last = c.points.length - 1;
+  for (let i = 0; i < last; i += 1) {
+    if (origin ? !placeMatches(c.points[i].place, origin) : i > 0) continue;
+    if (!destination) return segment(c, i, last);
+    for (let j = last; j > i; j -= 1) if (placeMatches(c.points[j].place, destination)) return segment(c, i, j);
+  }
+  return null;
+}
+
+// ---------- ratings ----------
+const VISIBLE_REVIEW = `((SELECT COUNT(*) FROM reviews o WHERE o.booking_id = r.booking_id) > 1
+  OR (SELECT MIN(o.created_at) FROM reviews o WHERE o.booking_id = r.booking_id) < datetime('now','-14 day'))`;
+const ratingOf = (userId) => db.prepare(`SELECT ROUND(AVG(r.rating),1) AS rating, COUNT(*) AS reviews FROM reviews r WHERE r.subject_id=? AND ${VISIBLE_REVIEW}`).get(userId);
+
+// ---------- who sees what ----------
+// Phone numbers are shared once a booking is confirmed. Before that, people talk in the chat.
+// Competing providers do not see the driver at all.
+const hasBooking = (userId, containerId, status) => !!db.prepare(`SELECT 1 FROM bookings WHERE trader_id=? AND container_id=? ${status ? 'AND status=?' : ''}`)
+  .get(...[userId, containerId, status].filter((x) => x !== undefined));
+function withoutPhone(c) {
+  const { driver_phone, contact_phone, ...rest } = c; // eslint-disable-line no-unused-vars
   return rest;
 }
-const containerFor = (u, c) => (seesContacts(u) || c.provider_id === u.id ? c : withoutContact(c));
+function withoutContact(c) {
+  const { driver_name, contact_name, ...rest } = withoutPhone(c); // eslint-disable-line no-unused-vars
+  return rest;
+}
+function containerFor(u, c) {
+  const full = { ...c, ...ratingOf(c.provider_id) };
+  if (u.role === 'admin' || c.provider_id === u.id) return full;
+  if (u.role !== 'trader') return withoutContact(full);
+  return hasBooking(u.id, c.id, 'confirmed') ? full : withoutPhone(full);
+}
+const isListed = (c) => c.status === 'open' && c.provider_status === 'approved' && !hasLeft(c);
 
 function broadcastContainer(id) {
   const c = getContainer(id);
@@ -167,9 +218,28 @@ function broadcastContainer(id) {
   const owner = `user:${c.provider_id}`;
   const hidden = db.prepare('SELECT blocker_id AS id FROM blocks WHERE blocked_id=? UNION SELECT blocked_id FROM blocks WHERE blocker_id=?')
     .all(c.provider_id, c.provider_id).map((r) => `user:${r.id}`);
-  io.to('market:contacts').to(owner).except(hidden).emit('container:update', c);
-  io.to('market').except([owner, ...hidden]).emit('container:update', withoutContact(c));
+  io.to('market').to(owner).except(hidden).emit('container:update', withoutContact(c));
 }
+
+// Kept in a list, so people also see what happened while the app was closed.
+function notify(userId, body, link) {
+  db.prepare('INSERT INTO notifications (user_id,body,link) VALUES (?,?,?)').run(userId, body, link);
+  io.to(`user:${userId}`).emit('notification', { body, link });
+}
+const routeOf = (c, b) => `${c.points[b.from_pos].place} to ${c.points[b.to_pos ?? c.points.length - 1].place}`;
+
+// Ends bookings when an account is suspended or deleted, or two people block each other, and tells the other side.
+function endBookings(list, status, reason) {
+  for (const b of list) {
+    const c = getContainer(b.container_id);
+    if (!c) continue;
+    db.prepare('UPDATE bookings SET status=? WHERE id=?').run(status, b.id);
+    notify(b.tell, `${routeOf(c, b)}: ${reason}`, b.tell === c.provider_id ? '#/provider' : '#/bookings');
+    broadcastContainer(c.id);
+  }
+}
+const activeBookingsOf = (userId, statuses = "'pending','confirmed'") => db.prepare(`SELECT b.*, CASE WHEN b.trader_id=? THEN c.provider_id ELSE b.trader_id END AS tell
+  FROM bookings b JOIN containers c ON c.id=b.container_id WHERE b.status IN (${statuses}) AND c.departure_date >= ? AND (b.trader_id=? OR c.provider_id=?)`).all(userId, today(), userId, userId);
 
 // ---------- auth ----------
 app.post('/api/auth/register-trader', authLimit, wrap(async (req, res) => {
@@ -178,7 +248,7 @@ app.post('/api/auth/register-trader', authLimit, wrap(async (req, res) => {
   const e = email(b.email); emailFree(e);
   const traderType = ['exporter', 'importer', 'both'].includes(b.trader_type) ? b.trader_type : 'exporter';
   const r = db.prepare(`INSERT INTO users (role,name,email,phone,password_hash,company,trader_type,terms_accepted_at) VALUES ('trader',?,?,?,?,?,?,datetime('now'))`)
-    .run(clean(str(b.name, { required: true, label: 'Name', max: 120 })), e, str(b.phone, { max: 20 }),
+    .run(clean(str(b.name, { required: true, label: 'Name', max: 120 })), e, b.phone ? phone(b.phone, 'Mobile') : '',
       bcrypt.hashSync(password(b.password), 10), clean(str(b.company, { max: 200 })), traderType);
   res.json({ ok: true, ...startSession(req, res, Number(r.lastInsertRowid)) });
 }));
@@ -264,17 +334,11 @@ function disconnectUser(id) { io.in(`user:${id}`).disconnectSockets(true); }
 
 function deleteAccount(user) {
   if (user.role === 'admin') throw new HttpError(403, 'The admin account cannot be deleted here');
-  const affected = db.prepare(`SELECT b.id, b.trader_id, b.container_id, c.provider_id, c.code FROM bookings b JOIN containers c ON c.id=b.container_id
-    WHERE b.status='confirmed' AND (b.trader_id=? OR c.provider_id=?)`).all(user.id, user.id);
+  endBookings(activeBookingsOf(user.id), 'cancelled', 'cancelled because the other person deleted their account.');
   const listings = db.prepare('SELECT id FROM containers WHERE provider_id=?').all(user.id);
   db.prepare('DELETE FROM users WHERE id=?').run(user.id); // everything else follows through ON DELETE CASCADE
   disconnectUser(user.id);
-  listings.forEach((l) => io.to('market').to('market:contacts').emit('container:removed', { id: l.id }));
-  for (const b of affected) {
-    const other = b.trader_id === user.id ? b.provider_id : b.trader_id;
-    io.to(`user:${other}`).emit('booking:cancelled', { bookingId: b.id, code: b.code });
-    broadcastContainer(b.container_id);
-  }
+  listings.forEach((l) => io.to('market').emit('container:removed', { id: l.id }));
   if (user.role === 'provider') io.to('admins').emit('admin:applications');
 }
 
@@ -298,6 +362,7 @@ app.get('/api/blocks', requireAuth, (req, res) => {
 app.post('/api/blocks', requireAuth, wrap(async (req, res) => {
   const u = otherUser(req, req.body?.user_id);
   db.prepare('INSERT OR IGNORE INTO blocks (blocker_id,blocked_id) VALUES (?,?)').run(req.user.id, u.id);
+  endBookings(activeBookingsOf(req.user.id, "'pending'").filter((b) => b.tell === u.id), 'cancelled', 'the request was withdrawn.');
   res.json({ ok: true });
 }));
 app.delete('/api/blocks/:id', requireAuth, (req, res) => {
@@ -341,7 +406,11 @@ app.post('/api/admin/users/:id/suspend', requireRole('admin'), wrap(async (req, 
       db.prepare("UPDATE containers SET status='closed' WHERE provider_id=? AND status='open'").run(u.id);
     }
   });
-  if (suspend) { disconnectUser(u.id); listings.forEach((l) => broadcastContainer(l.id)); }
+  if (suspend) {
+    endBookings(activeBookingsOf(u.id), 'cancelled', 'cancelled because the other account was suspended. Please make other arrangements.');
+    disconnectUser(u.id);
+    listings.forEach((l) => broadcastContainer(l.id));
+  }
   res.json({ ok: true });
 }));
 
@@ -411,34 +480,111 @@ app.post('/api/admin/providers/:id/decision', requireRole('admin'), wrap(async (
   if (status !== 'approved' && !note) throw new HttpError(400, 'Add a note telling the provider why');
   db.prepare(`UPDATE provider_profiles SET status=?, decision_note=?, decided_at=datetime('now') WHERE user_id=?`).run(status, note, p.user_id);
   if (status !== 'approved') {
+    const open = db.prepare("SELECT id FROM containers WHERE provider_id=? AND status='open'").all(p.user_id);
     db.prepare(`UPDATE containers SET status='closed' WHERE provider_id=? AND status='open'`).run(p.user_id);
+    endBookings(activeBookingsOf(p.user_id, "'pending'").filter((b) => b.trader_id === b.tell), 'declined', 'this provider cannot take bookings right now.');
+    open.forEach((c) => broadcastContainer(c.id));
   }
+  // Live updates follow the approval straight away, without waiting for a reconnect.
+  const sockets = io.in(`user:${p.user_id}`);
+  if (status === 'approved') sockets.socketsJoin('market'); else sockets.socketsLeave('market');
   notifyProvider(p.user_id);
   res.json({ ok: true });
 }));
 
 // ---------- marketplace ----------
 app.get('/api/containers', requireMarket, (req, res) => {
-  const where = ["c.status = 'open'", "c.departure_date >= date('now')", "pp.status = 'approved'",
+  const q = Object.fromEntries(Object.entries(req.query).map(([k, v]) => [k, String(v).trim().slice(0, 80)]));
+  const where = ["c.status = 'open'", 'c.departure_date >= ?', "pp.status = 'approved'",
     'NOT EXISTS (SELECT 1 FROM blocks k WHERE (k.blocker_id=? AND k.blocked_id=c.provider_id) OR (k.blocker_id=c.provider_id AND k.blocked_id=?))'];
-  const params = [req.user.id, req.user.id];
-  if (MODES.includes(req.query.mode)) { where.push('c.mode = ?'); params.push(req.query.mode); }
-  if (req.query.origin) { where.push('c.origin LIKE ?'); params.push(`%${String(req.query.origin).slice(0, 80)}%`); }
-  if (req.query.destination) { where.push('c.destination LIKE ?'); params.push(`%${String(req.query.destination).slice(0, 80)}%`); }
-  let rows = db.prepare(`${CONTAINER_SQL} WHERE ${where.join(' AND ')} ORDER BY c.departure_date`).all(...params).map(shapeContainer);
-  const minCbm = Number(req.query.min_cbm);
-  if (minCbm > 0) rows = rows.filter((c) => c.available_cbm >= minCbm);
+  const params = [today(), req.user.id, req.user.id];
+  if (MODES.includes(q.mode)) { where.push('c.mode = ?'); params.push(q.mode); }
+  if (q.date) {
+    if (!isDate(q.date)) throw new HttpError(400, 'Pick a valid date');
+    where.push('c.departure_date = ?'); params.push(q.date);
+  }
+  const minCbm = Number(q.min_cbm) || 0;
+  const minKg = Number(q.min_kg) || 0;
+  const rows = db.prepare(`${CONTAINER_SQL} WHERE ${where.join(' AND ')} ORDER BY c.departure_date, c.departure_time IS NULL, c.departure_time`).all(...params)
+    .filter((c) => !hasLeft(c)).map(shapeContainer)
+    .map((c) => ({ ...c, match: matchRoute(c, q.origin, q.destination) }))
+    .filter((c) => c.match && c.match.available_cbm >= minCbm && c.match.available_kg >= minKg);
+  if (q.sort === 'price') rows.sort((a, b) => a.match.price_per_cbm - b.match.price_per_cbm);
+  if (q.sort === 'space') rows.sort((a, b) => b.match.available_cbm - a.match.available_cbm);
   res.json({ containers: rows.map((c) => containerFor(req.user, c)) });
 });
 
 app.get('/api/containers/:id', requireMarket, (req, res) => {
   const c = getContainer(Number(req.params.id));
-  if (!c) throw new HttpError(404, 'Container not found');
-  res.json({ container: containerFor(req.user, c) });
+  const u = req.user;
+  const mine = c && (u.role === 'admin' || c.provider_id === u.id || hasBooking(u.id, c.id, 'confirmed'));
+  if (!c || !(mine || (isListed(c) && !isBlocked(u.id, c.provider_id)))) throw new HttpError(404, 'This trip is no longer available');
+  res.json({ container: { ...containerFor(u, c), listed: isListed(c) } });
+});
+
+// What people check before they agree to a trip. No phone number or email here.
+app.get('/api/users/:id/profile', requireMarket, (req, res) => {
+  const id = Number(req.params.id);
+  const u = db.prepare(`SELECT u.id, u.role, u.name, u.company, u.trader_type, u.created_at, pp.status AS provider_status, pp.city, pp.state, pp.modes, pp.fleet_details, pp.years_in_operation
+    FROM users u LEFT JOIN provider_profiles pp ON pp.user_id=u.id WHERE u.id=? AND u.suspended_at IS NULL`).get(id);
+  const linked = u && db.prepare('SELECT 1 FROM bookings b JOIN containers c ON c.id=b.container_id WHERE b.trader_id=? AND c.provider_id=?').get(id, req.user.id);
+  const allowed = u && u.role !== 'admin' && (u.id === req.user.id || req.user.role === 'admin' || (u.role === 'provider' ? u.provider_status === 'approved' : linked));
+  if (!allowed) throw new HttpError(404, 'Profile not found');
+  const trips = db.prepare(`SELECT COUNT(*) AS n FROM bookings b JOIN containers c ON c.id=b.container_id WHERE b.status='confirmed' AND c.departure_date < ? AND (b.trader_id=? OR c.provider_id=?)`).get(today(), id, id).n;
+  const reviews = db.prepare(`SELECT r.rating, r.comment, r.created_at, a.name AS author FROM reviews r LEFT JOIN users a ON a.id=r.author_id
+    WHERE r.subject_id=? AND ${VISIBLE_REVIEW} ORDER BY r.id DESC LIMIT 30`).all(id);
+  res.json({ profile: { ...u, verified: u.provider_status === 'approved', trips, ...ratingOf(id) }, reviews });
+});
+
+// ---------- trip alerts and notifications ----------
+app.get('/api/alerts', requireRole('trader'), (req, res) => {
+  res.json({ alerts: db.prepare('SELECT * FROM alerts WHERE user_id=? AND (date IS NULL OR date >= ?) ORDER BY id DESC').all(req.user.id, today()) });
+});
+app.post('/api/alerts', requireRole('trader'), wrap(async (req, res) => {
+  const b = req.body || {};
+  const origin = str(b.origin, { required: true, label: 'From', max: 80 });
+  const destination = str(b.destination, { required: true, label: 'To', max: 80 });
+  const date = str(b.date, { max: 10 }) || null;
+  if (date && (!isDate(date) || date < today())) throw new HttpError(400, 'Pick a date from today onwards');
+  if (db.prepare('SELECT COUNT(*) AS n FROM alerts WHERE user_id=?').get(req.user.id).n >= 20) throw new HttpError(409, 'You can have up to 20 alerts. Delete one first.');
+  if (!db.prepare('SELECT 1 FROM alerts WHERE user_id=? AND origin=? AND destination=? AND date IS ?').get(req.user.id, origin, destination, date)) {
+    db.prepare('INSERT INTO alerts (user_id,origin,destination,date) VALUES (?,?,?,?)').run(req.user.id, origin, destination, date);
+  }
+  res.json({ ok: true });
+}));
+app.delete('/api/alerts/:id', requireRole('trader'), (req, res) => {
+  db.prepare('DELETE FROM alerts WHERE id=? AND user_id=?').run(Number(req.params.id), req.user.id);
+  res.json({ ok: true });
+});
+function sendAlerts(c) {
+  const told = new Set();
+  for (const a of db.prepare(`SELECT a.* FROM alerts a JOIN users u ON u.id=a.user_id WHERE u.suspended_at IS NULL AND (a.date IS NULL OR a.date=?)`).all(c.departure_date)) {
+    if (told.has(a.user_id) || isBlocked(a.user_id, c.provider_id)) continue;
+    const m = matchRoute(c, a.origin, a.destination);
+    if (!m) continue;
+    told.add(a.user_id);
+    notify(a.user_id, `New trip from ${m.from} to ${m.to} on ${niceDate(c.departure_date)}`, `#/trip/${c.id}/${m.from_pos}/${m.to_pos}`);
+  }
+}
+
+app.get('/api/notifications', requireAuth, (req, res) => {
+  res.json({
+    notifications: db.prepare('SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 50').all(req.user.id),
+    unread: db.prepare('SELECT COUNT(*) AS n FROM notifications WHERE user_id=? AND read_at IS NULL').get(req.user.id).n,
+  });
+});
+app.post('/api/notifications/read', requireAuth, (req, res) => {
+  db.prepare("UPDATE notifications SET read_at=datetime('now') WHERE user_id=? AND read_at IS NULL").run(req.user.id);
+  res.json({ ok: true });
 });
 
 // ---------- provider: containers ----------
-function containerFields(b) {
+function saveStops(id, stops) {
+  db.prepare('DELETE FROM stops WHERE container_id=?').run(id);
+  stops.forEach((s, i) => db.prepare('INSERT INTO stops (container_id,pos,place,price_per_cbm) VALUES (?,?,?,?)').run(id, i + 1, s.place, s.price_per_cbm));
+}
+
+function containerFields(b, user, cur) {
   if (!MODES.includes(b.mode)) throw new HttpError(400, 'Mode must be rail, road, ship or air');
   const f = {
     code: str(b.code, { required: true, label: 'Container / vehicle ID', max: 40 }).toUpperCase(),
@@ -457,11 +603,27 @@ function containerFields(b) {
     driver_phone: phone(b.driver_phone, 'Driver / contact phone'),
     cargo_details: str(b.cargo_details, { max: 500 }) || null,
     notes: str(b.notes, { max: 500 }) || null,
+    departure_time: str(b.departure_time, { max: 5 }) || null,
+    instant_book: [true, 1, '1', 'true', 'on'].includes(b.instant_book) ? 1 : 0,
   };
+  const stops = (Array.isArray(b.stops) ? b.stops : []).map((s) => ({
+    place: clean(str(s?.place, { required: true, label: 'Stop', max: 120 })),
+    price_per_cbm: num(s?.price_per_cbm, { min: 1, max: 1e7, label: 'Price to the stop' }),
+  }));
+  if (stops.length > 8) throw new HttpError(400, 'A trip can have up to 8 stops');
+  const prices = [0, ...stops.map((s) => s.price_per_cbm), f.price_per_cbm];
+  if (prices.some((p, i) => i > 0 && p <= prices[i - 1])) throw new HttpError(400, 'Prices must go up along the route, with the full trip the highest');
   [f.code, f.container_type, f.origin, f.destination, f.driver_name, f.cargo_details, f.notes].forEach(clean);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(f.departure_date)) throw new HttpError(400, 'Departure date must be YYYY-MM-DD');
-  if (f.provider_used_cbm > f.capacity_cbm) throw new HttpError(400, 'Filled space cannot exceed capacity');
-  return f;
+  if (!isDate(f.departure_date)) throw new HttpError(400, 'Pick a valid departure date');
+  if (f.departure_time && !/^([01]\d|2[0-3]):[0-5]\d$/.test(f.departure_time)) throw new HttpError(400, 'Pick a valid departure time');
+  // An old trip can still be edited, for example to close it, but not moved to a time that has passed.
+  const moved = !cur || cur.departure_date !== f.departure_date || (cur.departure_time || null) !== f.departure_time;
+  if (moved && hasLeft(f)) throw new HttpError(400, 'Departure must be in the future');
+  if (f.arrival_date && (!isDate(f.arrival_date) || f.arrival_date < f.departure_date)) throw new HttpError(400, 'Arrival must be a valid date on or after departure');
+  if (f.provider_used_cbm > f.capacity_cbm || f.provider_used_kg > f.capacity_kg) throw new HttpError(400, 'Filled space and weight cannot exceed capacity');
+  const modes = db.prepare('SELECT modes FROM provider_profiles WHERE user_id=?').get(user.id).modes.split(',');
+  if (!modes.includes(f.mode) && cur?.mode !== f.mode) throw new HttpError(400, `You are approved for ${modes.join(', ')} only`);
+  return { f, stops };
 }
 
 app.get('/api/provider/containers', requireApprovedProvider, (req, res) => {
@@ -469,13 +631,17 @@ app.get('/api/provider/containers', requireApprovedProvider, (req, res) => {
 });
 
 app.post('/api/provider/containers', requireApprovedProvider, requireTerms, wrap(async (req, res) => {
-  const f = containerFields(req.body || {});
-  const r = db.prepare(`INSERT INTO containers (provider_id,code,mode,container_type,origin,destination,departure_date,arrival_date,capacity_cbm,capacity_kg,provider_used_cbm,provider_used_kg,price_per_cbm,notes,driver_name,driver_phone,cargo_details)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(req.user.id, f.code, f.mode, f.container_type, f.origin, f.destination, f.departure_date,
+  const { f, stops } = containerFields(req.body || {}, req.user);
+  const id = tx(() => {
+    const r = db.prepare(`INSERT INTO containers (provider_id,code,mode,container_type,origin,destination,departure_date,arrival_date,capacity_cbm,capacity_kg,provider_used_cbm,provider_used_kg,price_per_cbm,notes,driver_name,driver_phone,cargo_details,departure_time,instant_book)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(req.user.id, f.code, f.mode, f.container_type, f.origin, f.destination, f.departure_date,
     f.arrival_date, f.capacity_cbm, f.capacity_kg, f.provider_used_cbm, f.provider_used_kg, f.price_per_cbm, f.notes,
-    f.driver_name, f.driver_phone, f.cargo_details);
-  const id = Number(r.lastInsertRowid);
+    f.driver_name, f.driver_phone, f.cargo_details, f.departure_time, f.instant_book);
+    saveStops(Number(r.lastInsertRowid), stops);
+    return Number(r.lastInsertRowid);
+  });
   broadcastContainer(id);
+  sendAlerts(getContainer(id));
   res.json({ container: getContainer(id) });
 }));
 
@@ -484,23 +650,64 @@ app.patch('/api/provider/containers/:id', requireApprovedProvider, requireTerms,
   const cur = getContainer(id);
   if (!cur || cur.provider_id !== req.user.id) throw new HttpError(404, 'Container not found');
   const b = req.body || {};
-  const merged = containerFields({ ...cur, ...b });
+  const { f: merged, stops } = containerFields({ ...cur, ...b }, req.user, cur);
+  const active = db.prepare("SELECT * FROM bookings WHERE container_id=? AND status IN ('pending','confirmed')").all(id);
+  const route = (o, st, d) => JSON.stringify([o, ...st.map((s) => s.place), d]);
+  if (active.length && route(merged.origin, stops, merged.destination) !== route(cur.origin, cur.stops, cur.destination)) {
+    throw new HttpError(409, 'Traders have already asked for space on this route. Cancel their bookings first, or publish a new trip.');
+  }
   const status = ['open', 'closed', 'departed'].includes(b.status) ? b.status : cur.status;
   if (merged.provider_used_cbm + cur.booked_cbm > merged.capacity_cbm + 1e-9) throw new HttpError(409, `Traders have already booked ${cur.booked_cbm} CBM; capacity cannot drop below that`);
   if (merged.provider_used_kg + cur.booked_kg > merged.capacity_kg + 1e-9) throw new HttpError(409, `Traders have already booked ${cur.booked_kg} kg; capacity cannot drop below that`);
   db.prepare(`UPDATE containers SET code=?,mode=?,container_type=?,origin=?,destination=?,departure_date=?,arrival_date=?,capacity_cbm=?,capacity_kg=?,
-    provider_used_cbm=?,provider_used_kg=?,price_per_cbm=?,notes=?,driver_name=?,driver_phone=?,cargo_details=?,status=?,updated_at=datetime('now') WHERE id=?`)
+    provider_used_cbm=?,provider_used_kg=?,price_per_cbm=?,notes=?,driver_name=?,driver_phone=?,cargo_details=?,departure_time=?,instant_book=?,status=?,updated_at=datetime('now') WHERE id=?`)
     .run(merged.code, merged.mode, merged.container_type, merged.origin, merged.destination, merged.departure_date, merged.arrival_date,
       merged.capacity_cbm, merged.capacity_kg, merged.provider_used_cbm, merged.provider_used_kg, merged.price_per_cbm, merged.notes,
-      merged.driver_name, merged.driver_phone, merged.cargo_details, status, id);
+      merged.driver_name, merged.driver_phone, merged.cargo_details, merged.departure_time, merged.instant_book, status, id);
+  saveStops(id, stops);
+  if (merged.departure_date !== cur.departure_date || merged.departure_time !== cur.departure_time) {
+    active.forEach((a) => notify(a.trader_id, `${routeOf(cur, a)}: departure changed to ${niceDate(merged.departure_date)}${merged.departure_time ? ` at ${merged.departure_time}` : ''}`, '#/bookings'));
+  }
   broadcastContainer(id);
   res.json({ container: getContainer(id) });
 }));
 
+// A booking as each side sees it. Phone numbers appear only while it is confirmed.
+function bookingFor(user, b) {
+  const c = getContainer(b.container_id);
+  const mine = b.trader_id === user.id;
+  const other = db.prepare('SELECT id, name, company, phone FROM users WHERE id=?').get(mine ? c.provider_id : b.trader_id);
+  const phoneNo = mine ? c.contact_phone : b.contact_phone || other.phone;
+  return {
+    ...b,
+    contact_phone: undefined,
+    from: c.points[b.from_pos].place,
+    to: c.points[b.to_pos ?? c.points.length - 1].place,
+    code: c.code,
+    mode: c.mode,
+    departure_date: c.departure_date,
+    departure_time: c.departure_time,
+    provider_id: c.provider_id,
+    other: { id: other.id, name: other.name, company: other.company, ...ratingOf(other.id) },
+    contact: b.status === 'confirmed' ? { name: mine ? c.contact_name : other.name, phone: phoneNo, company: other.company } : null,
+    left: hasLeft(c),
+    can_review: b.status === 'confirmed' && hasLeft(c) && !db.prepare('SELECT 1 FROM reviews WHERE booking_id=? AND author_id=?').get(b.id, user.id),
+  };
+}
+
+// Requests nobody answered end after 24 hours, or when the trip leaves.
+const REQUEST_HOURS = 24;
+function expireRequests() {
+  const late = db.prepare(`SELECT b.*, c.departure_date, c.departure_time, b.created_at < datetime('now','-${REQUEST_HOURS} hours') AS old
+    FROM bookings b JOIN containers c ON c.id=b.container_id WHERE b.status='pending'`).all().filter((b) => b.old || hasLeft(b));
+  endBookings(late.map((b) => ({ ...b, tell: b.trader_id })), 'expired', 'the provider did not answer in time. Try another trip.');
+}
+setInterval(expireRequests, 60 * 1000).unref();
+
 app.get('/api/provider/bookings', requireApprovedProvider, (req, res) => {
-  res.json({ bookings: db.prepare(`SELECT b.*, c.code, c.origin, c.destination, c.departure_date, u.name AS trader_name, u.company AS trader_company, COALESCE(b.contact_phone, u.phone) AS trader_phone, u.id AS trader_user_id
-    FROM bookings b JOIN containers c ON c.id = b.container_id JOIN users u ON u.id = b.trader_id
-    WHERE c.provider_id = ? AND b.status = 'confirmed' ORDER BY b.created_at DESC`).all(req.user.id) });
+  expireRequests();
+  res.json({ bookings: db.prepare(`SELECT b.* FROM bookings b JOIN containers c ON c.id = b.container_id
+    WHERE c.provider_id = ? AND b.status IN ('pending','confirmed') ORDER BY b.status DESC, c.departure_date, b.id`).all(req.user.id).map((b) => bookingFor(req.user, b)) });
 });
 
 // ---------- bookings (no online payment: trader and provider settle directly) ----------
@@ -510,44 +717,89 @@ app.post('/api/bookings', requireRole('trader'), requireTerms, wrap(async (req, 
   const cbm = num(b.cbm, { min: 0.1, max: 10000, label: 'Space (CBM)' });
   const kg = num(b.weight_kg, { min: 1, max: 1e6, label: 'Weight (kg)' });
   const desc = clean(str(b.cargo_description, { required: true, label: 'Cargo description', max: 500 }));
-
   const contactPhone = phone(b.contact_phone || req.user.phone, 'Your phone number');
 
-  const booking = tx(() => {
-    const c = getContainer(containerId);
-    if (!c || c.status !== 'open' || isBlocked(req.user.id, c.provider_id)) throw new HttpError(404, 'This container is not open for booking');
-    if (c.departure_date < new Date().toISOString().slice(0, 10)) throw new HttpError(409, 'This container has already departed');
-    if (cbm > c.available_cbm) throw new HttpError(409, `Only ${c.available_cbm} CBM is available now`);
-    if (kg > c.available_kg) throw new HttpError(409, `Only ${c.available_kg} kg of weight capacity is available now`);
-    const amountPaise = Math.round(cbm * c.price_per_cbm * 100);
-    const r = db.prepare(`INSERT INTO bookings (container_id,trader_id,cbm,weight_kg,cargo_description,contact_phone,amount_paise,status)
-      VALUES (?,?,?,?,?,?,?,'confirmed')`).run(containerId, req.user.id, cbm, kg, desc, contactPhone, amountPaise);
-    return db.prepare('SELECT * FROM bookings WHERE id = ?').get(Number(r.lastInsertRowid));
+  const { booking, c } = tx(() => {
+    const trip = getContainer(containerId);
+    if (!trip || !isListed(trip) || isBlocked(req.user.id, trip.provider_id)) throw new HttpError(404, 'This trip is no longer available');
+    const last = trip.points.length - 1;
+    const from = b.from_pos === undefined ? 0 : Number(b.from_pos);
+    const to = b.to_pos === undefined ? last : Number(b.to_pos);
+    if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to > last || from >= to) throw new HttpError(400, 'Pick where your cargo gets on and off');
+    const part = segment(trip, from, to);
+    if (cbm > part.available_cbm) throw new HttpError(409, `Only ${part.available_cbm} CBM is available now`);
+    if (kg > part.available_kg) throw new HttpError(409, `Only ${part.available_kg} kg of weight capacity is available now`);
+    if (db.prepare("SELECT 1 FROM bookings WHERE trader_id=? AND container_id=? AND status='pending'").get(req.user.id, containerId)) {
+      throw new HttpError(409, 'You already have a request waiting on this trip');
+    }
+    const r = db.prepare(`INSERT INTO bookings (container_id,trader_id,from_pos,to_pos,cbm,weight_kg,cargo_description,contact_phone,amount_paise,status)
+      VALUES (?,?,?,?,?,?,?,?,?,?)`).run(containerId, req.user.id, from, to, cbm, kg, desc, contactPhone, Math.round(cbm * part.price_per_cbm * 100), trip.instant_book ? 'confirmed' : 'pending');
+    return { c: trip, booking: db.prepare('SELECT * FROM bookings WHERE id = ?').get(Number(r.lastInsertRowid)) };
   });
-  broadcastContainer(containerId);
-  const c = getContainer(containerId);
-  io.to(`user:${c.provider_id}`).emit('booking:new', { bookingId: booking.id });
-  res.json({ booking, contact: { name: c.contact_name, phone: c.contact_phone, company: c.provider_company } });
+  notify(c.provider_id, booking.status === 'confirmed'
+    ? `${req.user.name} booked ${cbm} CBM from ${routeOf(c, booking)}`
+    : `${req.user.name} asks for ${cbm} CBM from ${routeOf(c, booking)}. Please accept or decline.`, '#/provider');
+  if (booking.status === 'confirmed') broadcastContainer(containerId);
+  io.to(`user:${c.provider_id}`).emit('booking:changed');
+  res.json({ booking: bookingFor(req.user, booking) });
 }));
 
-// Either side can cancel a reservation, which frees the space again.
+const bookingById = (id) => db.prepare('SELECT b.*, c.provider_id FROM bookings b JOIN containers c ON c.id = b.container_id WHERE b.id = ?').get(Number(id));
+
+for (const answer of ['accept', 'decline']) {
+  app.post(`/api/bookings/:id/${answer}`, requireApprovedProvider, requireTerms, wrap(async (req, res) => {
+    expireRequests();
+    const { b, c } = tx(() => {
+      const row = bookingById(req.params.id);
+      if (!row || row.provider_id !== req.user.id) throw new HttpError(404, 'Request not found');
+      if (row.status !== 'pending') throw new HttpError(409, `This request is already ${row.status}`);
+      const trip = getContainer(row.container_id);
+      if (answer === 'accept') {
+        const part = segment(trip, row.from_pos, row.to_pos);
+        if (row.cbm > part.available_cbm || row.weight_kg > part.available_kg) throw new HttpError(409, `Not enough space left: ${part.available_cbm} CBM and ${part.available_kg} kg are free on this part of the trip`);
+      }
+      db.prepare('UPDATE bookings SET status=? WHERE id=?').run(answer === 'accept' ? 'confirmed' : 'declined', row.id);
+      return { b: row, c: trip };
+    });
+    notify(b.trader_id, answer === 'accept' ? `${routeOf(c, b)}: your request was accepted. You can now call the driver.` : `${routeOf(c, b)}: your request was declined. Try another trip.`, '#/bookings');
+    io.to(`user:${b.trader_id}`).emit('booking:changed');
+    if (answer === 'accept') broadcastContainer(c.id);
+    res.json({ booking: bookingFor(req.user, bookingById(b.id)) });
+  }));
+}
+
+// Either side can cancel before the trip leaves, which frees the space again.
 app.post('/api/bookings/:id/cancel', requireRole('trader', 'provider'), wrap(async (req, res) => {
-  const b = db.prepare(`SELECT b.*, c.provider_id, c.code FROM bookings b JOIN containers c ON c.id = b.container_id WHERE b.id = ?`).get(Number(req.params.id));
+  const b = bookingById(req.params.id);
   if (!b || ![b.trader_id, b.provider_id].includes(req.user.id)) throw new HttpError(404, 'Booking not found');
-  if (b.status !== 'confirmed') throw new HttpError(409, 'This booking is already cancelled');
+  if (!['pending', 'confirmed'].includes(b.status)) throw new HttpError(409, `This booking is already ${b.status}`);
+  const c = getContainer(b.container_id);
+  if (hasLeft(c)) throw new HttpError(409, 'This trip has already left');
   db.prepare(`UPDATE bookings SET status='cancelled' WHERE id=?`).run(b.id);
   broadcastContainer(b.container_id);
   const other = req.user.id === b.trader_id ? b.provider_id : b.trader_id;
-  io.to(`user:${other}`).emit('booking:cancelled', { bookingId: b.id, code: b.code });
+  notify(other, `${routeOf(c, b)}: ${req.user.name} cancelled the booking`, other === b.provider_id ? '#/provider' : '#/bookings');
+  io.to(`user:${other}`).emit('booking:cancelled', { bookingId: b.id, code: c.code });
   res.json({ ok: true });
 }));
 
 app.get('/api/bookings', requireRole('trader'), (req, res) => {
-  res.json({ bookings: db.prepare(`SELECT b.*, c.code, c.mode, c.container_type, c.origin, c.destination, c.departure_date, c.provider_id, c.cargo_details, u.company AS provider_company,
-      COALESCE(c.driver_name, u.name) AS contact_name, COALESCE(c.driver_phone, u.phone) AS provider_phone
-    FROM bookings b JOIN containers c ON c.id = b.container_id JOIN users u ON u.id = c.provider_id
-    WHERE b.trader_id = ? ORDER BY b.created_at DESC`).all(req.user.id) });
+  expireRequests();
+  res.json({ bookings: db.prepare('SELECT * FROM bookings WHERE trader_id = ? ORDER BY id DESC LIMIT 200').all(req.user.id).map((b) => bookingFor(req.user, b)) });
 });
+
+app.post('/api/bookings/:id/review', requireRole('trader', 'provider'), requireTerms, wrap(async (req, res) => {
+  const b = bookingById(req.params.id);
+  if (!b || ![b.trader_id, b.provider_id].includes(req.user.id)) throw new HttpError(404, 'Booking not found');
+  if (!bookingFor(req.user, b).can_review) throw new HttpError(409, 'You can rate once, after the trip has left');
+  const rating = num(req.body?.rating, { min: 1, max: 5, label: 'Rating' });
+  if (!Number.isInteger(rating)) throw new HttpError(400, 'Rating must be 1 to 5 stars');
+  const other = req.user.id === b.trader_id ? b.provider_id : b.trader_id;
+  db.prepare('INSERT INTO reviews (booking_id,author_id,subject_id,rating,comment) VALUES (?,?,?,?,?)')
+    .run(b.id, req.user.id, other, rating, clean(str(req.body?.comment, { max: 500 })) || null);
+  notify(other, `${req.user.name} rated your trip together. Rate them too to see it.`, other === b.provider_id ? '#/provider' : '#/bookings');
+  res.json({ ok: true });
+}));
 
 // ---------- chat ----------
 function convoFor(user, id) {
@@ -568,7 +820,7 @@ app.get('/api/conversations', requireAuth, (req, res) => {
   res.json({ conversations: rows });
 });
 
-// Traders start chats with providers; approved providers can start chats with traders who booked them.
+// Traders start chats with providers; approved providers can start chats with traders who asked them for space.
 app.post('/api/conversations', requireMarket, requireTerms, wrap(async (req, res) => {
   let traderId; let providerId;
   const containerId = req.body?.container_id ? Number(req.body.container_id) : null;
@@ -580,7 +832,7 @@ app.post('/api/conversations', requireMarket, requireTerms, wrap(async (req, res
   } else if (req.user.role === 'provider') {
     providerId = req.user.id;
     traderId = Number(req.body?.trader_id);
-    if (!db.prepare(`SELECT 1 FROM users WHERE id=? AND role='trader'`).get(traderId)) throw new HttpError(404, 'Trader not found');
+    if (!db.prepare('SELECT 1 FROM bookings b JOIN containers c ON c.id=b.container_id WHERE b.trader_id=? AND c.provider_id=?').get(traderId, providerId)) throw new HttpError(404, 'Trader not found');
   } else throw new HttpError(403, 'Chat is between traders and providers');
   if (isBlocked(traderId, providerId)) throw new HttpError(403, 'Messages with this user are blocked');
   db.prepare('INSERT OR IGNORE INTO conversations (trader_id,provider_id,container_id) VALUES (?,?,?)').run(traderId, providerId, containerId);
@@ -623,7 +875,7 @@ io.use((socket, next) => {
 io.on('connection', (socket) => {
   const u = socket.user;
   socket.join(`user:${u.id}`);
-  if (canSeeMarket(u)) socket.join(seesContacts(u) ? 'market:contacts' : 'market');
+  if (canSeeMarket(u)) socket.join('market');
   if (u.role === 'admin') socket.join('admins');
   socket.on('chat:send', (data, ack) => {
     try { ack?.({ ok: true, message: sendMessage(u, data?.conversationId, data?.body) }); } catch (e) { ack?.({ ok: false, error: e.message }); }

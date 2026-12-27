@@ -29,13 +29,15 @@ Data lives in `data/cargo.db`. Delete that folder to start fresh. Set `SEED_DEMO
 
 **Trader self-registration.** Exporters and importers sign up instantly with no checks.
 
-**Live container-wise availability.** Approved providers list each container/vehicle with trip, capacity (CBM and kg), space already filled offline, and price per CBM. All traders and approved providers see free space per container, with a fill bar, filters by mode/route/minimum CBM, and live updates over WebSockets the moment anyone books, cancels or edits.
+**Trips, like ride sharing.** Approved providers publish a trip in four short steps: route with up to 8 stops, date and time, free space, and price per CBM to each place. They choose whether bookings confirm instantly or wait for their answer.
 
-**Driver and cargo details, direct contact.** Each listing carries a driver/contact name, phone number and cargo details. Registered traders and admins see them on the listing; other providers do not.
+**Search by from, to and date.** Results show price, free space, rating and any stops, and update live. A search for part of a route finds trips passing through both places, priced for that part. Common city names match each other, such as Madras and Chennai. Traders can create an alert for a route.
 
-**Click to reserve, no online payment.** A trader enters CBM, weight, cargo and a phone number, and the space is reserved at once. Overbooking is blocked inside a database transaction. The trader gets the driver's contact and the provider gets the trader's, and they agree price, pickup and payment themselves. The price shown is an estimate. Either side can cancel, which frees the space.
+**Ask, accept, contact.** A trader asks for space and the provider accepts or declines within 24 hours, after which the request ends by itself. Phone numbers are shared once a booking is confirmed; before that, they chat. There is no payment in the app, and the price shown is an estimate. Space is counted for each leg between stops, so it is never overbooked. Either side can cancel before departure.
 
-**Chat.** One-to-one trader and provider chat with real-time delivery, typing indicator and unread counts. Traders start a chat from any container; providers from a booking.
+**Ratings.** After the trip leaves, each side rates the other. Ratings show once both have rated, or after 14 days.
+
+**Chat and notifications.** One-to-one chat with typing indicator and unread counts, plus a notification list that keeps what happened while the app was closed.
 
 **Safety and accounts.** Users accept terms at sign-up, can report or block each other, and can delete their account in the app or at `/delete-account`. Admins review reports and suspend users. Abusive words are stopped before posting.
 
@@ -61,6 +63,8 @@ src/server.js        API routes, booking logic, realtime
 src/db.js            schema and demo seed
 src/quality.js       provider data-quality scoring
 public/              index.html, app.js, styles.css
+src/places.js        other names for the same city
+src/clock.js         Indian date and time
 src/pages.js         privacy, terms, support and account deletion pages
 test/flow.test.js    end-to-end test
 mobile/              Android and iOS apps
@@ -71,5 +75,5 @@ mobile/              Android and iOS apps
 - Document uploads for provider applications (GST certificate, licence scans)
 - Push, email or SMS notifications, password reset, OTP verification
 - Online payment (removed; see git history for the earlier Razorpay version), invoices/GST
-- Map/distance search for "nearby" containers (currently text match on origin/destination)
+- Map and distance search (places match by name)
 - Postgres for running more than one server

@@ -36,7 +36,7 @@ Both stores log in and try the app, so they must find something in it. On your l
 
 1. Register a trader, for example `review-trader@yourdomain`.
 2. Apply as a provider, for example `review-provider@yourdomain`, then approve it from your admin account.
-3. As that provider, list two or three containers with departure dates at least two months ahead.
+3. As that provider, publish two or three trips with departure dates at least two months ahead.
 
 ## Step 4. Google Play
 
@@ -70,14 +70,14 @@ Both stores log in and try the app, so they must find something in it. On your l
 - **Short description:** Find and book spare space in containers, trucks, rail and air cargo.
 - **Category:** Business
 - **Full description:**
-  > CargoSpace helps small exporters and importers ship without paying for a full container. See the free space in partly filled containers, trucks, wagons and air cargo, updated live. Reserve what you need, then call or message the provider to agree pickup and price. Logistics providers are inspected before they can list space. No payment is taken in the app.
+  > CargoSpace helps small exporters and importers ship without paying for a full container. Search by route and date to find trucks, containers, wagons and air cargo with free space, including stops on the way. Ask for the space you need, and call the driver once they accept. Rate each other after the trip. Logistics providers are inspected before they can list space. No payment is taken in the app.
 - **Privacy policy:** `https://your-address/privacy`
 - **Support page:** `https://your-address/support`
 - **Account deletion page (Google asks):** `https://your-address/delete-account`
 - **Reviewer login:** the two accounts from step 3.
-- **Note to reviewers:** "Traders register instantly. Providers are approved by an administrator after an inspection. Report is on every listing and chat, Block is in every chat, and Delete account is under Account. The app sells physical transport arranged between businesses and takes no payment."
+- **Note to reviewers:** "Traders register instantly. Providers are approved by an administrator after an inspection. Report is on every trip and chat, Block is in every chat, and Delete account is under Account. The app sells physical transport arranged between businesses and takes no payment."
 
-**Data questions (Google "Data safety", Apple "App Privacy").** Collected and linked to the user, only to make the app work: name, email, phone number, address (providers), business and tax IDs (providers), messages, listings and bookings. Data is encrypted in transit and users can delete it. No location, contacts, photos, advertising or tracking. Other users see phone numbers on listings and bookings.
+**Data questions (Google "Data safety", Apple "App Privacy").** Collected and linked to the user, only to make the app work: name, email, phone number, address (providers), business and tax IDs (providers), messages, listings and bookings. Data is encrypted in transit and users can delete it. No location, contacts, photos, advertising or tracking. The other side of a confirmed booking sees the phone number.
 
 **Age rating.** Answer yes to users being able to message each other.
 

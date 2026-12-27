@@ -1,5 +1,7 @@
 # CargoSpace: current development status
 
+> **Later the same day** the app was changed to work like ride sharing. That added stops, date and weight search, city names, accept and decline, trip alerts, a notification list and ratings, and fixed bugs B1 to B7, B10 and B11. The report below describes the version before that.
+
 Inspected on 27 December 2026. **Version inspected:** commit `403878d`, branch `claude/project-thread-56tjtm` ([PR 2](https://github.com/mugunthanarasu28-gif/CargoSpace/pull/2)).
 
 **Which version you have matters.** PR 1 and PR 2 are both still open:
