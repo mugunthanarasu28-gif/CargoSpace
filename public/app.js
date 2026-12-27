@@ -1,7 +1,10 @@
 /* CargoSpace front end: a small hash-routed single page app with no build step. */
 (() => {
   const $app = document.getElementById('app');
-  const state = { user: null, provider: null, socket: null, unread: 0, containers: new Map(), activeConvo: null };
+  const state = { user: null, provider: null, socket: null, unread: 0, containers: new Map(), activeConvo: null, token: null };
+  // Inside the phone apps, native.js provides this and SERVER is the hosted address. In a browser both are empty.
+  const native = window.CargoNative || null;
+  const SERVER = window.CARGOSPACE_SERVER || '';
 
   // ---------- utilities ----------
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -12,15 +15,27 @@
   const today = () => new Date().toISOString().slice(0, 10);
 
   async function api(path, opts = {}) {
-    const res = await fetch(path, {
-      method: opts.method || (opts.body ? 'POST' : 'GET'),
-      headers: opts.body ? { 'Content-Type': 'application/json' } : {},
-      body: opts.body ? JSON.stringify(opts.body) : undefined,
-      credentials: 'same-origin',
-    });
+    const headers = opts.body ? { 'Content-Type': 'application/json' } : {};
+    if (native) headers['X-Client'] = 'app';
+    if (state.token) headers.Authorization = `Bearer ${state.token}`;
+    let res;
+    try {
+      res = await fetch(SERVER + path, {
+        method: opts.method || (opts.body ? 'POST' : 'GET'),
+        headers,
+        body: opts.body ? JSON.stringify(opts.body) : undefined,
+        credentials: 'same-origin',
+      });
+    } catch { throw new Error('Cannot reach CargoSpace. Check your internet connection and try again.'); }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+    if (native && data.token) await setToken(data.token);
     return data;
+  }
+
+  async function setToken(token) {
+    state.token = token || null;
+    await native?.saveToken(state.token);
   }
 
   function toast(msg, ms = 3200) {
@@ -60,6 +75,10 @@
 
   const callLink = (phone) => (phone ? `<a class="tel" href="tel:${esc(String(phone).replace(/[^\d+]/g, ''))}">${esc(phone)}</a>` : '<span class="muted">No phone given</span>');
 
+  // Legal pages live on the server. In the phone apps they open in the phone's browser.
+  const pageLink = (path, text) => `<a href="${esc(SERVER)}${path}" target="_blank" rel="noopener">${text}</a>`;
+  const termsBox = () => `<label class="agree"><input type="checkbox" name="accept_terms" value="true" required><span>I am 18 or over and agree to the ${pageLink('/terms', 'terms of use')} and ${pageLink('/privacy', 'privacy policy')}.</span></label>`;
+
   const go = (hash) => { location.hash = hash; };
   const isMarketUser = () => state.user && (state.user.role !== 'provider' || state.user.provider_status === 'approved');
 
@@ -69,12 +88,31 @@
     state.user = me.user; state.provider = me.provider || null;
     if (state.user && !state.socket) connectSocket();
     if (!state.user && state.socket) { state.socket.disconnect(); state.socket = null; }
+    if (!state.user && state.token) await setToken(null);
     if (state.user) refreshUnread();
     renderNav();
+    if (state.user && !state.user.terms_accepted) askForTerms();
+  }
+
+  async function logout() {
+    try { await api('/api/auth/logout', { method: 'POST' }); } catch { /* still log out on this device */ }
+    await setToken(null);
+    state.user = null; state.provider = null; state.unread = 0;
+    state.socket?.disconnect(); state.socket = null;
+    renderNav();
+    go('#/');
+  }
+
+  // Accounts created before the terms existed.
+  function askForTerms() {
+    if (document.getElementById('terms-form')) return;
+    const m = modal(`<h2>Please accept our terms</h2><p>You need to do this once before you can book, list space or chat.</p>
+      <form id="terms-form" class="stack">${termsBox()}<p class="error"></p><button type="submit">Continue</button></form>`);
+    bindForm(m.querySelector('form'), async () => { await api('/api/me/accept-terms', { method: 'POST' }); state.user.terms_accepted = 1; m.remove(); });
   }
 
   function connectSocket() {
-    const s = io({ withCredentials: true });
+    const s = io(SERVER || undefined, state.token ? { auth: { token: state.token } } : { withCredentials: true });
     state.socket = s;
     const setLive = (on) => document.querySelectorAll('.live').forEach((el) => el.classList.toggle('off', !on));
     s.on('connect', () => setLive(true));
@@ -87,6 +125,8 @@
         if (el) { el.textContent = 'typing…'; clearTimeout(el._t); el._t = setTimeout(() => { el.textContent = ''; }, 2000); }
       }
     });
+    s.on('container:removed', (d) => { state.containers.delete(d.id); if (route().name === 'market') drawGrid(); });
+    s.on('admin:reports', () => { if (route().name === 'admin') render(); });
     s.on('booking:new', () => { toast('New booking received'); if (route().name === 'provider') render(); });
     s.on('booking:cancelled', (d) => { toast(`A booking on ${d.code} was cancelled`); if (['bookings', 'provider'].includes(route().name)) render(); });
     s.on('provider:status', async () => { await loadMe(); toast('Your application status changed'); render(); });
@@ -116,11 +156,11 @@
       if (u.role === 'provider') links += link('provider', 'provider', state.user.provider_status === 'approved' ? 'My containers' : 'My application');
       if (u.role === 'admin') links += link('admin', 'admin', 'Provider approvals');
       if (u.role !== 'admin' && isMarketUser()) links += link('chat', 'chat', `Messages${state.unread ? `<span class="badge-dot">${state.unread}</span>` : ''}`);
+      links += link('account', 'account', 'Account');
     }
+    document.body.classList.toggle('signed-in', !!u);
     nav.innerHTML = links;
-    who.innerHTML = u ? `<span>${esc(u.name)} · ${esc(u.role)}</span><button class="ghost" id="logout" style="color:#cfd8e6">Log out</button>` : '';
-    const lo = document.getElementById('logout');
-    if (lo) lo.onclick = async () => { await api('/api/auth/logout', { method: 'POST' }); await loadMe(); go('#/'); };
+    who.innerHTML = u ? `<span>${esc(u.name)} · ${esc(u.role)}</span>` : '';
   }
 
   // ---------- router ----------
@@ -129,7 +169,7 @@
     return { name, args: rest };
   }
 
-  const views = { '': home, login, register, apply, market, bookings, provider, admin, chat };
+  const views = { '': home, login, register, apply, market, bookings, provider, admin, chat, account };
 
   async function render() {
     const r = route();
@@ -139,7 +179,16 @@
     if (r.name === 'market' && !isMarketUser()) return go('#/provider');
     if (r.name !== 'chat') state.activeConvo = null;
     const view = views[r.name] || home;
-    try { await view(...r.args); } catch (e) { $app.innerHTML = `<div class="card"><p class="error">${esc(e.message)}</p></div>`; }
+    $app.onclick = null;
+    try { await view(...r.args); labelCells(); } catch (e) { $app.innerHTML = `<div class="card"><p class="error">${esc(e.message)}</p></div>`; }
+  }
+
+  // On phones, table rows become cards. Each cell carries its column name for the stylesheet to show.
+  function labelCells() {
+    $app.querySelectorAll('table').forEach((t) => {
+      const heads = [...t.querySelectorAll('th')].map((h) => h.textContent);
+      t.querySelectorAll('tbody tr').forEach((tr) => [...tr.children].forEach((td, i) => { if (heads[i]) td.dataset.label = heads[i]; }));
+    });
   }
 
   function defaultRoute() {
@@ -161,7 +210,8 @@
         <div class="card"><h3>Live availability</h3><p class="muted">See free space container by container, updated the moment someone books.</p></div>
         <div class="card"><h3>Verified providers</h3><p class="muted">Rail, road, sea and air providers are approved only after an inspection and a data quality review.</p></div>
         <div class="card"><h3>Contact directly</h3><p class="muted">See the driver and cargo details, then call or message to agree pickup and price. No online payment.</p></div>
-      </div>`;
+      </div>
+      <p class="small muted" style="text-align:center;margin-top:20px">${pageLink('/privacy', 'Privacy')} · ${pageLink('/terms', 'Terms')} · ${pageLink('/support', 'Support')}</p>`;
   }
 
   function login() {
@@ -193,6 +243,7 @@
             <label>I am an<select name="trader_type"><option value="exporter">Exporter</option><option value="importer">Importer</option><option value="both">Both</option></select></label>
             <label>Password<input name="password" type="password" minlength="6" required></label>
           </div>
+          ${termsBox()}
           <p class="error"></p>
           <button type="submit">Create account</button>
           <p class="small muted">Run a logistics business? <a href="#/apply">Apply as a provider</a>.</p>
@@ -240,6 +291,7 @@
         <p class="muted">Rail, road, sea and air operators can list spare space once approved. We score the completeness and accuracy of your details, then inspect your yard, fleet or office. Approval follows a passed inspection.</p>
         <form id="f" class="stack">
           ${providerFormFields()}
+          ${termsBox()}
           <p class="error"></p>
           <button type="submit">Submit application</button>
         </form>
@@ -273,7 +325,7 @@
         ${c.notes ? `<div class="small muted">${esc(c.notes)}</div>` : ''}
         <div class="row" style="margin-top:10px">
           ${canBook ? `<button data-book="${c.id}">Book space</button>` : ''}
-          ${state.user.role === 'trader' ? `<button class="secondary" data-chat="${c.provider_id}" data-container="${c.id}">Message provider</button>` : ''}
+          ${state.user.role === 'trader' ? `<button class="secondary" data-chat="${c.provider_id}" data-container="${c.id}">Message provider</button><button class="ghost" data-report="${c.provider_id}" data-container="${c.id}" data-name="${esc(c.provider_company || c.provider_name)}">Report</button>` : ''}
           ${c.available_cbm <= 0 ? '<span class="pill rejected">Full</span>' : ''}
         </div>
       </article>`;
@@ -306,6 +358,7 @@
     document.getElementById('grid').addEventListener('click', (e) => {
       const b = e.target.closest('[data-book]'); if (b) openBooking(Number(b.dataset.book));
       const ch = e.target.closest('[data-chat]'); if (ch) startChat({ provider_id: Number(ch.dataset.chat), container_id: Number(ch.dataset.container) });
+      const rp = e.target.closest('[data-report]'); if (rp) reportUser({ user_id: Number(rp.dataset.report), container_id: Number(rp.dataset.container) }, rp.dataset.name);
     });
     await load();
   }
@@ -511,7 +564,7 @@
 
   // ---------- admin ----------
   async function admin() {
-    const { providers, min_score: min } = await api('/api/admin/providers');
+    const [{ providers, min_score: min }, { reports }] = await Promise.all([api('/api/admin/providers'), api('/api/admin/reports')]);
     $app.innerHTML = `
       <div class="stack">
         <h1>Provider approvals</h1>
@@ -544,7 +597,27 @@
               </div>
             </div>
           </div>`).join('') : '<div class="card empty">No applications yet.</div>'}
+        <h1>Reports</h1>
+        <p class="muted">Review each report within 24 hours. Suspending a user logs them out and closes their listings.</p>
+        ${reports.length ? reports.map((r) => `
+          <div class="card">
+            <div class="row spread"><b>${esc(r.reported_name)}${r.reported_company ? ` · ${esc(r.reported_company)}` : ''}</b><span class="pill ${r.status === 'open' ? 'submitted' : ''}">${esc(r.status)}</span></div>
+            <p class="small"><b>${esc(label(r.reason))}</b>, reported by ${esc(r.reporter_name || 'a deleted user')} on ${fmtDate(r.created_at)}${r.container_code ? ` about ${esc(r.container_code)}` : ''}<br>${esc(r.details || '')}</p>
+            ${r.container_code ? `<p class="small muted">Listing text: ${esc([r.cargo_details, r.container_notes].filter(Boolean).join(' · ') || 'none')}</p>` : ''}
+            ${r.messages.length ? `<details class="small"><summary>Last ${r.messages.length} messages</summary>${r.messages.map((m) => `<div><b>${esc(m.sender)}:</b> ${esc(m.body)}</div>`).join('')}</details>` : ''}
+            <div class="row" style="margin-top:10px">${r.status === 'open' ? `<button class="secondary" data-resolve="${r.id}">Mark resolved</button>` : ''}
+              <button class="${r.suspended ? 'secondary' : 'danger'}" data-suspend="${r.reported_id}" data-to="${r.suspended ? '0' : '1'}">${r.suspended ? 'Lift suspension' : 'Suspend user'}</button></div>
+          </div>`).join('') : '<div class="card empty">No reports.</div>'}
       </div>`;
+    $app.onclick = async (e) => {
+      const rs = e.target.closest('[data-resolve]'); const su = e.target.closest('[data-suspend]');
+      if (!rs && !su) return;
+      try {
+        if (rs) await api(`/api/admin/reports/${rs.dataset.resolve}/resolve`, { method: 'POST' });
+        else await api(`/api/admin/users/${su.dataset.suspend}/suspend`, { body: { suspended: su.dataset.to === '1' } });
+        toast('Saved'); render();
+      } catch (ex) { toast(ex.message); }
+    };
     $app.querySelectorAll('form[data-act]').forEach((f) => {
       f.addEventListener('submit', async (e) => {
         e.preventDefault();
@@ -565,6 +638,57 @@
     } catch (e) { toast(e.message); }
   }
 
+  function reportUser(target, name) {
+    const reasons = { abuse: 'Abusive or offensive', spam: 'Spam', fraud: 'Fraud or scam', false_listing: 'False listing or details', illegal_goods: 'Illegal or dangerous goods', other: 'Something else' };
+    const m = modal(`<h2>Report ${esc(name)}</h2><form class="stack">
+      <label>What is wrong?<select name="reason">${Object.entries(reasons).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></label>
+      <label>Details (optional)<textarea name="details" rows="3" maxlength="1000"></textarea></label>
+      <p class="small muted">Our team reviews reports within 24 hours. ${target.conversation_id ? 'They can read the recent messages in this chat. ' : ''}The other person is not told who reported them.</p>
+      <p class="error"></p><div class="row"><button type="submit">Send report</button><button type="button" class="secondary" data-close>Cancel</button></div></form>`);
+    bindForm(m.querySelector('form'), async (d) => { await api('/api/reports', { body: { ...d, ...target } }); m.remove(); toast('Thank you. We will review this report.'); });
+  }
+
+  function blockUser(id, name) {
+    const m = modal(`<h2>Block ${esc(name)}?</h2><p>You will not see each other's listings or be able to message or book. You can undo this under Account.</p>
+      <div class="row"><button class="danger" id="bl-yes">Block</button><button class="secondary" data-close>Cancel</button></div>`);
+    m.querySelector('#bl-yes').onclick = async () => {
+      m.remove();
+      try { await api('/api/blocks', { body: { user_id: id } }); toast('Blocked'); } catch (e) { toast(e.message); }
+      render();
+    };
+  }
+
+  // ---------- account ----------
+  async function account() {
+    const u = state.user;
+    const { blocks } = await api('/api/blocks');
+    $app.innerHTML = `
+      <div class="stack narrow">
+        <div class="card"><h1>Account</h1>
+          <p><b>${esc(u.name)}</b>${u.company ? `<br>${esc(u.company)}` : ''}<br><span class="muted">${esc(u.email)}${u.phone ? ` · ${esc(u.phone)}` : ''} · ${esc(u.role)}</span></p>
+          <button class="secondary" id="logout">Log out</button></div>
+        <div class="card"><h2>Blocked users</h2>${blocks.length ? blocks.map((b) => `<div class="row spread"><span>${esc(b.name)}${b.company ? ` · ${esc(b.company)}` : ''}</span><button class="ghost" data-unblock="${b.id}">Unblock</button></div>`).join('') : '<p class="muted small">You have not blocked anyone.</p>'}</div>
+        <div class="card"><h2>Help and legal</h2><p>${pageLink('/support', 'Support')} · ${pageLink('/privacy', 'Privacy policy')} · ${pageLink('/terms', 'Terms of use')}</p></div>
+        ${u.role === 'admin' ? '' : `<div class="card"><h2>Delete account</h2><p class="small muted">Removes your profile, listings, bookings and messages for good.</p><button class="danger" id="del">Delete my account</button></div>`}
+      </div>`;
+    document.getElementById('logout').onclick = logout;
+    $app.onclick = async (e) => {
+      const b = e.target.closest('[data-unblock]'); if (!b) return;
+      try { await api(`/api/blocks/${b.dataset.unblock}`, { method: 'DELETE' }); } catch (ex) { toast(ex.message); }
+      render();
+    };
+    const del = document.getElementById('del');
+    if (del) del.onclick = () => {
+      const m = modal(`<h2>Delete your account?</h2><p>This cannot be undone. Open bookings are cancelled and the other party is told.</p>
+        <form class="stack"><label>Enter your password to confirm<input name="password" type="password" required autocomplete="current-password"></label><p class="error"></p>
+        <div class="row"><button type="submit" class="danger">Delete for good</button><button type="button" class="secondary" data-close>Keep my account</button></div></form>`);
+      bindForm(m.querySelector('form'), async (d) => {
+        await api('/api/account/delete', { body: { email: u.email, password: d.password } });
+        m.remove(); await logout(); toast('Your account has been deleted.');
+      });
+    };
+  }
+
   async function chat(id) {
     const { conversations } = await api('/api/conversations');
     const active = id ? Number(id) : null;
@@ -578,9 +702,11 @@
           <div class="small muted">${c.container_code ? `Re: ${esc(c.container_code)} · ` : ''}${esc((c.last_body || 'No messages yet').slice(0, 60))}</div></a>`).join('')
           : `<p class="empty small">No conversations yet. ${state.user.role === 'trader' ? 'Use “Message provider” on any container.' : 'Message a trader from your bookings list.'}</p>`}</div>
         <div class="pane">${cur ? `
-          <div class="pane-head row spread"><div><a href="#/chat" class="small">← All</a> <b>${esc(other(cur))}</b>${cur.container_code ? `<div class="small muted">About container ${esc(cur.container_code)}</div>` : ''}</div></div>
+          <div class="pane-head row spread"><div><a href="#/chat" class="small">← All</a> <b>${esc(other(cur))}</b>${cur.container_code ? `<div class="small muted">About container ${esc(cur.container_code)}</div>` : ''}</div>
+            <div class="row"><button class="ghost" id="rep">Report</button>${cur.blocked_by_me ? '' : '<button class="ghost" id="blk">Block</button>'}</div></div>
           <div class="msgs" id="msgs"></div><div class="typing" id="typing"></div>
-          <form class="composer" id="composer"><input name="body" placeholder="Type a message" autocomplete="off" required maxlength="2000"><button type="submit">Send</button></form>`
+          ${cur.blocked_by_me ? '<p class="composer small muted">You blocked this user. Unblock them under Account to chat again.</p>'
+            : '<form class="composer" id="composer"><input name="body" placeholder="Type a message" autocomplete="off" required maxlength="2000"><button type="submit">Send</button></form>'}`
           : '<div class="empty">Pick a conversation</div>'}</div>
       </div>`;
     if (!cur) return;
@@ -589,7 +715,12 @@
     box.innerHTML = messages.map(msgHtml).join('');
     box.scrollTop = box.scrollHeight;
     refreshUnread();
+    const otherId = state.user.role === 'trader' ? cur.provider_id : cur.trader_id;
+    document.getElementById('rep').onclick = () => reportUser({ user_id: otherId, conversation_id: cur.id }, other(cur));
+    const blk = document.getElementById('blk');
+    if (blk) blk.onclick = () => blockUser(otherId, other(cur));
     const form = document.getElementById('composer');
+    if (!form) return;
     let lastTyping = 0;
     form.body.addEventListener('input', () => {
       if (Date.now() - lastTyping > 1500) { lastTyping = Date.now(); state.socket?.emit('chat:typing', { conversationId: cur.id }); }
@@ -600,12 +731,12 @@
       if (!text) return;
       form.body.value = '';
       if (state.socket?.connected) {
-        state.socket.emit('chat:send', { conversationId: cur.id, body: text }, (r) => { if (!r.ok) toast(r.error); });
+        state.socket.emit('chat:send', { conversationId: cur.id, body: text }, (r) => { if (!r.ok) { toast(r.error); form.body.value ||= text; } });
       } else {
         api(`/api/conversations/${cur.id}/messages`, { body: { body: text } }).catch((ex) => toast(ex.message));
       }
     });
-    form.body.focus();
+    if (!native) form.body.focus(); // on a phone this would pop the keyboard up over the chat
   }
 
   const msgHtml = (m) => `<div class="msg ${m.sender_id === state.user.id ? 'me' : ''}" data-mid="${m.id}">${esc(m.body)}<time>${fmtTime(m.created_at)}</time></div>`;
@@ -629,5 +760,32 @@
 
   // ---------- boot ----------
   window.addEventListener('hashchange', render);
-  loadMe().then(render).catch((e) => { $app.innerHTML = `<p class="error">${esc(e.message)}</p>`; });
+  const showOnline = () => { document.getElementById('offline').hidden = navigator.onLine; };
+  window.addEventListener('offline', showOnline);
+
+  async function start() {
+    try { await loadMe(); await render(); } catch (e) {
+      $app.innerHTML = `<div class="card empty"><p>${esc(e.message)}</p><button id="retry">Try again</button></div>`;
+      document.getElementById('retry').onclick = start;
+    }
+  }
+  window.addEventListener('online', () => { showOnline(); if (document.getElementById('retry')) start(); });
+
+  native?.onBack(() => {
+    const open = document.querySelector('.modal-bg');
+    if (open) { if (!open.querySelector('#terms-form')) open.remove(); return true; }
+    if (location.hash === defaultHash()) return false; // on the first screen, Back leaves the app
+    go(route().name === 'chat' && route().args.length ? '#/chat' : defaultHash());
+    return true;
+  });
+  // Phones cut the live connection in the background, so catch up when the app is opened again.
+  native?.onResume(() => {
+    if (!state.user) return;
+    state.socket?.connect();
+    refreshUnread();
+    if (['market', 'chat', 'bookings', 'provider'].includes(route().name) && !document.querySelector('.modal-bg') && !document.activeElement?.matches('input,textarea,select')) render();
+  });
+  const defaultHash = () => (state.user ? defaultRoute() : '#/');
+
+  (async () => { showOnline(); state.token = (await native?.loadToken()) || null; await start(); })();
 })();

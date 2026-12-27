@@ -47,7 +47,7 @@ test('full booking flow', async () => {
   const admin = client(); const prov = client(); const trader = client(); const trader2 = client();
 
   // Provider applies with weak data, then fixes it.
-  let r = await prov('/api/auth/apply-provider', { name: 'P', email: 'p@x.in', password: 'secret1', legal_name: 'P Logistics', modes: ['road'] });
+  let r = await prov('/api/auth/apply-provider', { name: 'P', email: 'p@x.in', password: 'secret1', accept_terms: true, legal_name: 'P Logistics', modes: ['road'] });
   assert.equal(r.status, 200);
   assert.ok(r.quality.score < 70, 'weak application scores low');
   r = await prov('/api/provider/containers');
@@ -85,9 +85,9 @@ test('full booking flow', async () => {
   assert.equal(r.container.available_cbm, 40);
 
   // Traders register freely and see availability.
-  r = await trader('/api/auth/register-trader', { name: 'T', email: 't@x.in', password: 'secret1' });
+  r = await trader('/api/auth/register-trader', { name: 'T', email: 't@x.in', password: 'secret1', accept_terms: true });
   assert.equal(r.status, 200);
-  await trader2('/api/auth/register-trader', { name: 'T2', email: 't2@x.in', password: 'secret1' });
+  await trader2('/api/auth/register-trader', { name: 'T2', email: 't2@x.in', password: 'secret1', accept_terms: true });
 
   // Live update reaches trader2 when trader books.
   const sock = io(BASE, { extraHeaders: { cookie: trader2.cookie() }, transports: ['websocket'] });
@@ -147,7 +147,7 @@ test('full booking flow', async () => {
 test('driver contacts are hidden from competing providers', async () => {
   const { DatabaseSync } = require('node:sqlite');
   const rival = client(); const trader = client(); const owner = client();
-  let r = await rival('/api/auth/apply-provider', { name: 'R', email: 'r@x.in', password: 'secret1', legal_name: 'Rival', modes: ['road'] });
+  let r = await rival('/api/auth/apply-provider', { name: 'R', email: 'r@x.in', password: 'secret1', accept_terms: true, legal_name: 'Rival', modes: ['road'] });
   assert.equal(r.status, 200);
   const db = new DatabaseSync(path.join(tmp, 't.db'));
   db.exec("UPDATE provider_profiles SET status='approved' WHERE legal_name='Rival'");
@@ -171,5 +171,88 @@ test('driver contacts are hidden from competing providers', async () => {
   r = await owner(`/api/provider/containers/${rivalView.id}`, { driver_phone: '9000000001' }, 'PATCH');
   assert.equal(r.container.contact_phone, '9000000001');
   assert.ok(!('contact_phone' in (await update)));
+  sock.close();
+});
+
+test('phone apps, safety tools and account deletion', async () => {
+  const origin = 'https://localhost';
+  const app = async (p, { token, body, method } = {}) => {
+    const res = await fetch(BASE + p, {
+      method: method || (body ? 'POST' : 'GET'),
+      headers: { Origin: origin, 'X-Client': 'app', ...(body ? { 'Content-Type': 'application/json' } : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    return { status: res.status, headers: res.headers, ...(await res.json()) };
+  };
+  const reg = { name: 'App Trader', email: 'app@x.in', password: 'secret1', phone: '9123456789' };
+  let r = await app('/api/auth/register-trader', { body: reg });
+  assert.equal(r.status, 400, 'terms must be accepted');
+  r = await app('/api/auth/register-trader', { body: { ...reg, accept_terms: 'true' } });
+  assert.equal(r.status, 200);
+  assert.match(r.token, /^[a-f0-9]{64}$/);
+  assert.equal(r.headers.get('set-cookie'), null, 'apps use the token, not a cookie');
+  assert.equal(r.headers.get('access-control-allow-origin'), origin);
+  const { token } = r;
+  const evil = await fetch(`${BASE}/api/me`, { headers: { Origin: 'https://evil.example' } });
+  assert.equal(evil.headers.get('access-control-allow-origin'), null);
+
+  const web = client();
+  r = await web('/api/auth/login', { email: 'p@x.in', password: 'secret1' });
+  assert.ok(!('token' in r), 'browsers never see the token');
+  const { user: prov } = await web('/api/me');
+
+  const sock = io(BASE, { auth: { token }, extraHeaders: { origin }, transports: ['websocket'] });
+  await new Promise((res, rej) => { sock.on('connect', res); sock.on('connect_error', rej); });
+  r = await app('/api/conversations', { token, body: { provider_id: prov.id } });
+  const conv = r.conversation.id;
+  let ack = await new Promise((res) => sock.emit('chat:send', { conversationId: conv, body: 'you bastard' }, res));
+  assert.equal(ack.ok, false, 'abusive words are stopped');
+  ack = await new Promise((res) => sock.emit('chat:send', { conversationId: conv, body: 'Can you take rapeseed oil from Scunthorpe?' }, res));
+  assert.ok(ack.ok, 'ordinary words are not');
+
+  // Report and block.
+  r = await web('/api/me'); const traderId = (await web('/api/conversations')).conversations.find((c) => c.id === conv).trader_id;
+  r = await web('/api/reports', { user_id: traderId, reason: 'spam', conversation_id: conv });
+  assert.equal(r.status, 200);
+  const stranger = client();
+  await stranger('/api/auth/login', { email: 't2@x.in', password: 'secret1' });
+  r = await stranger('/api/reports', { user_id: traderId, reason: 'spam', conversation_id: conv });
+  assert.equal(r.status, 404, 'cannot attach a chat you are not in');
+  const before = (await app('/api/containers', { token })).containers.length;
+  assert.ok(before > 0);
+  await web('/api/blocks', { user_id: traderId });
+  assert.equal((await app('/api/containers', { token })).containers.length, 0, 'blocked users do not see the listings');
+  ack = await new Promise((res) => sock.emit('chat:send', { conversationId: conv, body: 'hello?' }, res));
+  assert.equal(ack.ok, false, 'blocked users cannot message');
+  await web(`/api/blocks/${traderId}`, undefined, 'DELETE');
+
+  // Admin reviews, suspends, and lifts the suspension.
+  const admin = client();
+  await admin('/api/auth/login', { email: 'admin@cargospace.local', password: 'adminpw' });
+  r = await admin('/api/admin/reports');
+  assert.equal(r.reports.length, 1);
+  assert.equal(r.reports[0].messages.length, 1);
+  assert.equal((await web('/api/admin/reports')).status, 403);
+  const dropped = new Promise((res) => sock.on('disconnect', res));
+  await admin(`/api/admin/users/${traderId}/suspend`, {});
+  await dropped;
+  assert.equal((await app('/api/bookings', { token })).status, 401);
+  assert.equal((await app('/api/auth/login', { body: reg })).status, 403);
+  await admin(`/api/admin/users/${traderId}/suspend`, { suspended: false });
+  const again = (await app('/api/auth/login', { body: reg })).token;
+
+  // Deleting an account frees its bookings and removes its data.
+  const cid = (await app('/api/containers', { token: again })).containers[0].id;
+  const free = async () => (await web(`/api/containers/${cid}`)).container.available_cbm;
+  const start = await free();
+  r = await app('/api/bookings', { token: again, body: { container_id: cid, cbm: 2, weight_kg: 10, cargo_description: 'Tea' } });
+  assert.equal(r.status, 200);
+  assert.equal(await free(), start - 2);
+  assert.equal((await app('/api/account/delete', { token: again, body: { password: 'wrong' } })).status, 401);
+  assert.equal((await app('/api/account/delete', { token: again, body: { password: 'secret1' } })).status, 200);
+  assert.equal(await free(), start);
+  assert.equal((await app('/api/auth/login', { body: reg })).status, 401);
+  assert.equal((await web('/api/conversations')).conversations.some((c) => c.id === conv), false);
+  for (const p of ['/privacy', '/terms', '/support', '/delete-account']) assert.equal((await fetch(BASE + p)).status, 200);
   sock.close();
 });

@@ -1,0 +1,27 @@
+{
+  "name": "cargospace-mobile",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Android and iOS apps for CargoSpace (Capacitor)",
+  "scripts": {
+    "build": "node build.mjs",
+    "sync": "npm run build && cap sync",
+    "android": "npm run sync && cap open android",
+    "ios": "npm run sync && cap open ios"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@capacitor/android": "^8.7.2",
+    "@capacitor/app": "^8.1.3",
+    "@capacitor/core": "^8.7.2",
+    "@capacitor/ios": "^8.7.2",
+    "@capacitor/keyboard": "^8.0.7",
+    "@capacitor/preferences": "^8.0.2"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^8.7.2",
+    "esbuild": "^0.28.2"
+  }
+}

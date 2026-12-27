@@ -1,0 +1,25 @@
+# Hosting blueprint for https://render.com. The disk keeps the database when the server restarts or updates.
+services:
+  - type: web
+    name: cargospace
+    runtime: node
+    region: singapore
+    plan: 0.5c-512mb
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /healthz
+    disk:
+      name: data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - { key: NODE_VERSION, value: "22" }
+      - { key: NODE_ENV, value: production }
+      - { key: DB_PATH, value: /var/data/cargo.db }
+      - { key: TRUST_PROXY, value: "1" }
+      - { key: SEED_DEMO, value: "0" }
+      # Render asks for these when you first create the service.
+      - { key: ADMIN_EMAIL, sync: false }
+      - { key: ADMIN_PASSWORD, sync: false }
+      - { key: SUPPORT_EMAIL, sync: false }
+      - { key: OPERATOR_NAME, sync: false }

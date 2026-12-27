@@ -113,6 +113,26 @@ CREATE TABLE IF NOT EXISTS messages (
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   read_at TEXT
 );
+
+-- One user stopping contact from another.
+CREATE TABLE IF NOT EXISTS blocks (
+  blocker_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  blocked_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (blocker_id, blocked_id)
+);
+
+CREATE TABLE IF NOT EXISTS reports (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  reporter_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  reported_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  conversation_id INTEGER REFERENCES conversations(id) ON DELETE SET NULL,
+  container_id INTEGER REFERENCES containers(id) ON DELETE SET NULL,
+  reason TEXT NOT NULL,
+  details TEXT,
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','resolved')),
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 `);
 
 // Upgrade databases created by v1, which had online payment and no driver details.
@@ -122,6 +142,7 @@ function addColumn(table, column) {
 }
 ['driver_name', 'driver_phone', 'cargo_details'].forEach((c) => addColumn('containers', c));
 addColumn('bookings', 'contact_phone');
+['terms_accepted_at', 'suspended_at'].forEach((c) => addColumn('users', c));
 db.exec("UPDATE bookings SET status='cancelled' WHERE status IN ('pending_payment','expired')");
 
 function tx(fn) {
@@ -138,17 +159,22 @@ function tx(fn) {
 
 // Seed an admin account (and optional demo data) on first run.
 function seed() {
-  const adminEmail = process.env.ADMIN_EMAIL || 'admin@cargospace.local';
+  const production = process.env.NODE_ENV === 'production';
+  if (production && (process.env.ADMIN_PASSWORD || 'admin123') === 'admin123') {
+    throw new Error('Set ADMIN_PASSWORD to a private value before running in production');
+  }
+  const adminEmail = (process.env.ADMIN_EMAIL || 'admin@cargospace.local').trim().toLowerCase();
   const exists = db.prepare('SELECT id FROM users WHERE email = ?').get(adminEmail);
   if (!exists) {
-    db.prepare(`INSERT INTO users (role,name,email,password_hash) VALUES ('admin','Platform Admin',?,?)`)
+    db.prepare(`INSERT INTO users (role,name,email,password_hash,terms_accepted_at) VALUES ('admin','Platform Admin',?,?,datetime('now'))`)
       .run(adminEmail, bcrypt.hashSync(process.env.ADMIN_PASSWORD || 'admin123', 10));
     console.log(`Seeded admin: ${adminEmail}`);
   }
-  if (process.env.SEED_DEMO === '0') return;
+  // Demo accounts have public passwords, so a live server only gets them when asked.
+  if (process.env.SEED_DEMO === '0' || (production && process.env.SEED_DEMO !== '1')) return;
   if (db.prepare("SELECT id FROM users WHERE email='provider@demo.in'").get()) return;
   const pw = bcrypt.hashSync('demo123', 10);
-  const p = db.prepare(`INSERT INTO users (role,name,email,phone,password_hash,company) VALUES ('provider','Ravi Kumar','provider@demo.in','9876543210',?,'Coastal Freight Lines')`).run(pw);
+  const p = db.prepare(`INSERT INTO users (role,name,email,phone,password_hash,company,terms_accepted_at) VALUES ('provider','Ravi Kumar','provider@demo.in','9876543210',?,'Coastal Freight Lines',datetime('now'))`).run(pw);
   const pid = Number(p.lastInsertRowid);
   db.prepare(`INSERT INTO provider_profiles (user_id,legal_name,gstin,pan,modes,address,city,state,pincode,fleet_details,years_in_operation,licence_no,status,quality_score,inspection_date,inspector,inspection_notes,inspection_passed,decision_note,decided_at)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'approved',92,date('now','-3 day'),'Demo Inspector','Yard and fleet verified.',1,'Approved after inspection',datetime('now','-2 day'))`)
@@ -158,7 +184,7 @@ function seed() {
   add.run(pid, 'CFLU4021337', 'ship', '40ft HC', 'Chennai Port', 'Jebel Ali, Dubai', '+5 day', '+16 day', 76, 26500, 41, 14000, 4200, 'LCL, general cargo only', 'Joseph Mathew', '9876501234', 'Garments and leather goods on board. No liquids or hazardous cargo.');
   add.run(pid, 'CFLU2009981', 'ship', '20ft', 'Chennai Port', 'Port Klang, Malaysia', '+8 day', '+15 day', 33, 21700, 20, 9000, 3800, null, 'Joseph Mathew', '9876501234', 'Machine parts on board. Palletised cargo preferred.');
   add.run(pid, 'TN09-AX-4521', 'road', '32ft MXL truck', 'Tiruppur', 'JNPT, Mumbai', '+2 day', '+5 day', 60, 9000, 25, 4000, 1100, 'Textiles preferred', 'Murugan S', '9876505678', 'Knitwear cartons on board. Dry cartons only.');
-  const t = db.prepare(`INSERT INTO users (role,name,email,phone,password_hash,company,trader_type) VALUES ('trader','Anita Shah','trader@demo.in','9123456780',?,'Shah Handicrafts','exporter')`).run(pw);
+  const t = db.prepare(`INSERT INTO users (role,name,email,phone,password_hash,company,trader_type,terms_accepted_at) VALUES ('trader','Anita Shah','trader@demo.in','9123456780',?,'Shah Handicrafts','exporter',datetime('now'))`).run(pw);
   console.log('Seeded demo provider (provider@demo.in / demo123) and trader (trader@demo.in / demo123)');
   return { pid, tid: Number(t.lastInsertRowid) };
 }

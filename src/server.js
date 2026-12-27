@@ -6,6 +6,8 @@ const express = require('express');
 const { Server } = require('socket.io');
 const bcrypt = require('bcryptjs');
 const { db, tx, seed } = require('./db');
+const { isAbusive } = require('./moderation');
+const rateLimit = require('./ratelimit');
 const { assessProvider, MIN_APPROVAL_SCORE } = require('./quality');
 
 const PORT = Number(process.env.PORT || 3000);
@@ -15,10 +17,31 @@ seed();
 
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server);
+// The phone apps load their screens from inside the app, so their requests come from these fixed origins.
+const APP_ORIGINS = ['https://localhost', 'capacitor://localhost'];
+const io = new Server(server, { cors: { origin: APP_ORIGINS } });
+
+if (process.env.TRUST_PROXY) app.set('trust proxy', Number(process.env.TRUST_PROXY));
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  if (APP_ORIGINS.includes(req.headers.origin)) {
+    res.setHeader('Access-Control-Allow-Origin', req.headers.origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Client');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE');
+    res.setHeader('Access-Control-Max-Age', '600');
+    if (req.method === 'OPTIONS') return res.status(204).end();
+  }
+  return next();
+});
+app.get('/healthz', (_req, res) => { db.prepare('SELECT 1').get(); res.json({ ok: true }); });
 
 app.use(express.json({ limit: '200kb' }));
 app.use(express.static(path.join(__dirname, '..', 'public')));
+require('./pages')(app);
 
 // ---------- helpers ----------
 class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
@@ -35,18 +58,23 @@ function parseCookies(header) {
 
 function userFromToken(token) {
   if (!token) return null;
-  return db.prepare(`SELECT u.id,u.role,u.name,u.email,u.phone,u.company,u.trader_type,pp.status AS provider_status
+  return db.prepare(`SELECT u.id,u.role,u.name,u.email,u.phone,u.company,u.trader_type,u.terms_accepted_at IS NOT NULL AS terms_accepted,pp.status AS provider_status
     FROM sessions s JOIN users u ON u.id = s.user_id
-    LEFT JOIN provider_profiles pp ON pp.user_id = u.id WHERE s.token = ?`).get(token) || null;
+    LEFT JOIN provider_profiles pp ON pp.user_id = u.id WHERE s.token = ? AND u.suspended_at IS NULL AND s.created_at > datetime('now','-30 day')`).get(token) || null;
 }
 
-function startSession(res, userId) {
+// Browsers get an HttpOnly cookie. The phone apps cannot use one across origins, so they get the token itself.
+function startSession(req, res, userId) {
   const token = crypto.randomBytes(32).toString('hex');
   db.prepare('INSERT INTO sessions (token,user_id) VALUES (?,?)').run(token, userId);
-  res.setHeader('Set-Cookie', `sid=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${60 * 60 * 24 * 30}`);
+  if (req.headers['x-client'] === 'app') return { token };
+  res.setHeader('Set-Cookie', `sid=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${60 * 60 * 24 * 30}${req.secure ? '; Secure' : ''}`);
+  return {};
 }
+const bearer = (header) => (/^Bearer ([a-f0-9]{64})$/.exec(header || '') || [])[1];
+const tokenOf = (req) => bearer(req.headers.authorization) || parseCookies(req.headers.cookie).sid;
 
-app.use((req, _res, next) => { req.user = userFromToken(parseCookies(req.headers.cookie).sid); next(); });
+app.use((req, _res, next) => { req.user = userFromToken(tokenOf(req)); next(); });
 
 const requireAuth = (req, _res, next) => (req.user ? next() : next(new HttpError(401, 'Please log in')));
 const requireRole = (...roles) => (req, _res, next) =>
@@ -91,6 +119,18 @@ function emailFree(e) {
   if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(e)) throw new HttpError(409, 'An account with this email already exists');
 }
 
+function clean(text) {
+  if (isAbusive(text)) throw new HttpError(400, 'Please remove abusive words before posting');
+  return text;
+}
+function mustAcceptTerms(b) {
+  if (![true, 'true', 'on', '1'].includes(b.accept_terms)) throw new HttpError(400, 'Please accept the terms of use and privacy policy');
+}
+// Accounts made before the terms existed must accept them before posting anything.
+const requireTerms = (req, _res, next) => (req.user?.terms_accepted ? next() : next(new HttpError(403, 'Please accept the terms of use first')));
+const isBlocked = (a, b) => !!db.prepare('SELECT 1 FROM blocks WHERE (blocker_id=? AND blocked_id=?) OR (blocker_id=? AND blocked_id=?)').get(a, b, b, a);
+const authLimit = rateLimit({ windowMs: 15 * 60 * 1000, max: Number(process.env.AUTH_RATE_LIMIT || 30) });
+
 // ---------- availability ----------
 const CONTAINER_SQL = `
 SELECT c.*, u.company AS provider_company, u.name AS provider_name, pp.modes AS provider_modes,
@@ -125,20 +165,22 @@ function broadcastContainer(id) {
   const c = getContainer(id);
   if (!c) return;
   const owner = `user:${c.provider_id}`;
-  io.to('market:contacts').to(owner).emit('container:update', c);
-  io.to('market').except(owner).emit('container:update', withoutContact(c));
+  const hidden = db.prepare('SELECT blocker_id AS id FROM blocks WHERE blocked_id=? UNION SELECT blocked_id FROM blocks WHERE blocker_id=?')
+    .all(c.provider_id, c.provider_id).map((r) => `user:${r.id}`);
+  io.to('market:contacts').to(owner).except(hidden).emit('container:update', c);
+  io.to('market').except([owner, ...hidden]).emit('container:update', withoutContact(c));
 }
 
 // ---------- auth ----------
-app.post('/api/auth/register-trader', wrap(async (req, res) => {
+app.post('/api/auth/register-trader', authLimit, wrap(async (req, res) => {
   const b = req.body || {};
+  mustAcceptTerms(b);
   const e = email(b.email); emailFree(e);
   const traderType = ['exporter', 'importer', 'both'].includes(b.trader_type) ? b.trader_type : 'exporter';
-  const r = db.prepare(`INSERT INTO users (role,name,email,phone,password_hash,company,trader_type) VALUES ('trader',?,?,?,?,?,?)`)
-    .run(str(b.name, { required: true, label: 'Name', max: 120 }), e, str(b.phone, { max: 20 }),
-      bcrypt.hashSync(password(b.password), 10), str(b.company, { max: 200 }), traderType);
-  startSession(res, Number(r.lastInsertRowid));
-  res.json({ ok: true });
+  const r = db.prepare(`INSERT INTO users (role,name,email,phone,password_hash,company,trader_type,terms_accepted_at) VALUES ('trader',?,?,?,?,?,?,datetime('now'))`)
+    .run(clean(str(b.name, { required: true, label: 'Name', max: 120 })), e, str(b.phone, { max: 20 }),
+      bcrypt.hashSync(password(b.password), 10), clean(str(b.company, { max: 200 })), traderType);
+  res.json({ ok: true, ...startSession(req, res, Number(r.lastInsertRowid)) });
 }));
 
 function providerFields(b) {
@@ -161,14 +203,15 @@ function providerFields(b) {
   };
 }
 
-app.post('/api/auth/apply-provider', wrap(async (req, res) => {
+app.post('/api/auth/apply-provider', authLimit, wrap(async (req, res) => {
   const b = req.body || {};
+  mustAcceptTerms(b);
   const e = email(b.email); emailFree(e);
   const f = providerFields(b);
   const user = { phone: str(b.phone, { max: 20 }) };
   const q = assessProvider(f, user);
   const uid = tx(() => {
-    const r = db.prepare(`INSERT INTO users (role,name,email,phone,password_hash,company) VALUES ('provider',?,?,?,?,?)`)
+    const r = db.prepare(`INSERT INTO users (role,name,email,phone,password_hash,company,terms_accepted_at) VALUES ('provider',?,?,?,?,?,datetime('now'))`)
       .run(str(b.name, { required: true, label: 'Contact name', max: 120 }), e, user.phone,
         bcrypt.hashSync(password(b.password), 10), str(b.company, { max: 200 }) || f.legal_name);
     const id = Number(r.lastInsertRowid);
@@ -177,21 +220,25 @@ app.post('/api/auth/apply-provider', wrap(async (req, res) => {
       f.pincode, f.fleet_details, f.years_in_operation, f.licence_no, f.website, q.score, JSON.stringify(q.checks));
     return id;
   });
-  startSession(res, uid);
   io.to('admins').emit('admin:applications');
-  res.json({ ok: true, quality: q });
+  res.json({ ok: true, quality: q, ...startSession(req, res, uid) });
 }));
 
-app.post('/api/auth/login', wrap(async (req, res) => {
-  const e = String(req.body?.email || '').trim().toLowerCase();
-  const u = db.prepare('SELECT id,password_hash FROM users WHERE email = ?').get(e);
-  if (!u || !bcrypt.compareSync(String(req.body?.password || ''), u.password_hash)) throw new HttpError(401, 'Wrong email or password');
-  startSession(res, u.id);
-  res.json({ ok: true });
+function checkPassword(b) {
+  const e = String(b?.email || '').trim().toLowerCase();
+  const u = db.prepare('SELECT id,role,password_hash,suspended_at FROM users WHERE email = ?').get(e);
+  if (!u || !bcrypt.compareSync(String(b?.password || ''), u.password_hash)) throw new HttpError(401, 'Wrong email or password');
+  return u;
+}
+
+app.post('/api/auth/login', authLimit, wrap(async (req, res) => {
+  const u = checkPassword(req.body);
+  if (u.suspended_at) throw new HttpError(403, 'This account is suspended. Contact support for help.');
+  res.json({ ok: true, ...startSession(req, res, u.id) });
 }));
 
 app.post('/api/auth/logout', (req, res) => {
-  const sid = parseCookies(req.headers.cookie).sid;
+  const sid = tokenOf(req);
   if (sid) db.prepare('DELETE FROM sessions WHERE token = ?').run(sid);
   res.setHeader('Set-Cookie', 'sid=; HttpOnly; Path=/; Max-Age=0');
   res.json({ ok: true });
@@ -206,6 +253,97 @@ app.get('/api/me', (req, res) => {
   }
   res.json(out);
 });
+
+// ---------- account: terms, blocking, reports, deletion (all required by the app stores) ----------
+app.post('/api/me/accept-terms', requireAuth, (req, res) => {
+  db.prepare("UPDATE users SET terms_accepted_at=datetime('now') WHERE id=?").run(req.user.id);
+  res.json({ ok: true });
+});
+
+function disconnectUser(id) { io.in(`user:${id}`).disconnectSockets(true); }
+
+function deleteAccount(user) {
+  if (user.role === 'admin') throw new HttpError(403, 'The admin account cannot be deleted here');
+  const affected = db.prepare(`SELECT b.id, b.trader_id, b.container_id, c.provider_id, c.code FROM bookings b JOIN containers c ON c.id=b.container_id
+    WHERE b.status='confirmed' AND (b.trader_id=? OR c.provider_id=?)`).all(user.id, user.id);
+  const listings = db.prepare('SELECT id FROM containers WHERE provider_id=?').all(user.id);
+  db.prepare('DELETE FROM users WHERE id=?').run(user.id); // everything else follows through ON DELETE CASCADE
+  disconnectUser(user.id);
+  listings.forEach((l) => io.to('market').to('market:contacts').emit('container:removed', { id: l.id }));
+  for (const b of affected) {
+    const other = b.trader_id === user.id ? b.provider_id : b.trader_id;
+    io.to(`user:${other}`).emit('booking:cancelled', { bookingId: b.id, code: b.code });
+    broadcastContainer(b.container_id);
+  }
+  if (user.role === 'provider') io.to('admins').emit('admin:applications');
+}
+
+// Works with email and password so the public web page can use it without the app.
+app.post('/api/account/delete', authLimit, wrap(async (req, res) => {
+  const u = checkPassword({ email: req.body?.email || req.user?.email, password: req.body?.password });
+  deleteAccount(u);
+  res.setHeader('Set-Cookie', 'sid=; HttpOnly; Path=/; Max-Age=0');
+  res.json({ ok: true });
+}));
+
+function otherUser(req, id) {
+  const u = db.prepare('SELECT id,role FROM users WHERE id=?').get(Number(id));
+  if (!u || u.id === req.user.id || u.role === 'admin') throw new HttpError(404, 'User not found');
+  return u;
+}
+
+app.get('/api/blocks', requireAuth, (req, res) => {
+  res.json({ blocks: db.prepare('SELECT u.id, u.name, u.company FROM blocks b JOIN users u ON u.id=b.blocked_id WHERE b.blocker_id=? ORDER BY b.created_at DESC').all(req.user.id) });
+});
+app.post('/api/blocks', requireAuth, wrap(async (req, res) => {
+  const u = otherUser(req, req.body?.user_id);
+  db.prepare('INSERT OR IGNORE INTO blocks (blocker_id,blocked_id) VALUES (?,?)').run(req.user.id, u.id);
+  res.json({ ok: true });
+}));
+app.delete('/api/blocks/:id', requireAuth, (req, res) => {
+  db.prepare('DELETE FROM blocks WHERE blocker_id=? AND blocked_id=?').run(req.user.id, Number(req.params.id));
+  res.json({ ok: true });
+});
+
+const REPORT_REASONS = ['abuse', 'spam', 'fraud', 'false_listing', 'illegal_goods', 'other'];
+app.post('/api/reports', requireAuth, wrap(async (req, res) => {
+  const b = req.body || {};
+  const u = otherUser(req, b.user_id);
+  if (!REPORT_REASONS.includes(b.reason)) throw new HttpError(400, 'Pick a reason');
+  const convo = b.conversation_id ? convoFor(req.user, b.conversation_id).id : null;
+  const listing = b.container_id ? db.prepare('SELECT id FROM containers WHERE id=? AND provider_id=?').get(Number(b.container_id), u.id)?.id ?? null : null;
+  db.prepare('INSERT INTO reports (reporter_id,reported_id,conversation_id,container_id,reason,details) VALUES (?,?,?,?,?,?)')
+    .run(req.user.id, u.id, convo, listing, b.reason, str(b.details, { max: 1000 }) || null);
+  io.to('admins').emit('admin:reports');
+  res.json({ ok: true });
+}));
+
+app.get('/api/admin/reports', requireRole('admin'), (_req, res) => {
+  const reports = db.prepare(`SELECT r.*, a.name AS reporter_name, u.name AS reported_name, u.company AS reported_company, u.email AS reported_email, u.role AS reported_role,
+      u.suspended_at IS NOT NULL AS suspended, c.code AS container_code, c.cargo_details, c.notes AS container_notes
+    FROM reports r JOIN users u ON u.id=r.reported_id LEFT JOIN users a ON a.id=r.reporter_id LEFT JOIN containers c ON c.id=r.container_id
+    ORDER BY r.status, r.id DESC LIMIT 200`).all();
+  const recent = db.prepare(`SELECT m.body, m.created_at, u.name AS sender FROM messages m JOIN users u ON u.id=m.sender_id WHERE m.conversation_id=? ORDER BY m.id DESC LIMIT 20`);
+  res.json({ reports: reports.map((r) => ({ ...r, messages: r.conversation_id ? recent.all(r.conversation_id).reverse() : [] })) });
+});
+app.post('/api/admin/reports/:id/resolve', requireRole('admin'), (req, res) => {
+  db.prepare("UPDATE reports SET status='resolved' WHERE id=?").run(Number(req.params.id));
+  res.json({ ok: true });
+});
+app.post('/api/admin/users/:id/suspend', requireRole('admin'), wrap(async (req, res) => {
+  const u = otherUser(req, req.params.id);
+  const suspend = req.body?.suspended !== false;
+  const listings = db.prepare("SELECT id FROM containers WHERE provider_id=? AND status='open'").all(u.id);
+  tx(() => {
+    db.prepare(`UPDATE users SET suspended_at=${suspend ? "datetime('now')" : 'NULL'} WHERE id=?`).run(u.id);
+    if (suspend) {
+      db.prepare('DELETE FROM sessions WHERE user_id=?').run(u.id);
+      db.prepare("UPDATE containers SET status='closed' WHERE provider_id=? AND status='open'").run(u.id);
+    }
+  });
+  if (suspend) { disconnectUser(u.id); listings.forEach((l) => broadcastContainer(l.id)); }
+  res.json({ ok: true });
+}));
 
 // ---------- provider: application ----------
 app.put('/api/provider/application', requireRole('provider'), wrap(async (req, res) => {
@@ -281,8 +419,9 @@ app.post('/api/admin/providers/:id/decision', requireRole('admin'), wrap(async (
 
 // ---------- marketplace ----------
 app.get('/api/containers', requireMarket, (req, res) => {
-  const where = ["c.status = 'open'", "c.departure_date >= date('now')", "pp.status = 'approved'"];
-  const params = [];
+  const where = ["c.status = 'open'", "c.departure_date >= date('now')", "pp.status = 'approved'",
+    'NOT EXISTS (SELECT 1 FROM blocks k WHERE (k.blocker_id=? AND k.blocked_id=c.provider_id) OR (k.blocker_id=c.provider_id AND k.blocked_id=?))'];
+  const params = [req.user.id, req.user.id];
   if (MODES.includes(req.query.mode)) { where.push('c.mode = ?'); params.push(req.query.mode); }
   if (req.query.origin) { where.push('c.origin LIKE ?'); params.push(`%${String(req.query.origin).slice(0, 80)}%`); }
   if (req.query.destination) { where.push('c.destination LIKE ?'); params.push(`%${String(req.query.destination).slice(0, 80)}%`); }
@@ -319,6 +458,7 @@ function containerFields(b) {
     cargo_details: str(b.cargo_details, { max: 500 }) || null,
     notes: str(b.notes, { max: 500 }) || null,
   };
+  [f.code, f.container_type, f.origin, f.destination, f.driver_name, f.cargo_details, f.notes].forEach(clean);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(f.departure_date)) throw new HttpError(400, 'Departure date must be YYYY-MM-DD');
   if (f.provider_used_cbm > f.capacity_cbm) throw new HttpError(400, 'Filled space cannot exceed capacity');
   return f;
@@ -328,7 +468,7 @@ app.get('/api/provider/containers', requireApprovedProvider, (req, res) => {
   res.json({ containers: db.prepare(`${CONTAINER_SQL} WHERE c.provider_id = ? ORDER BY c.departure_date DESC`).all(req.user.id).map(shapeContainer) });
 });
 
-app.post('/api/provider/containers', requireApprovedProvider, wrap(async (req, res) => {
+app.post('/api/provider/containers', requireApprovedProvider, requireTerms, wrap(async (req, res) => {
   const f = containerFields(req.body || {});
   const r = db.prepare(`INSERT INTO containers (provider_id,code,mode,container_type,origin,destination,departure_date,arrival_date,capacity_cbm,capacity_kg,provider_used_cbm,provider_used_kg,price_per_cbm,notes,driver_name,driver_phone,cargo_details)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(req.user.id, f.code, f.mode, f.container_type, f.origin, f.destination, f.departure_date,
@@ -339,7 +479,7 @@ app.post('/api/provider/containers', requireApprovedProvider, wrap(async (req, r
   res.json({ container: getContainer(id) });
 }));
 
-app.patch('/api/provider/containers/:id', requireApprovedProvider, wrap(async (req, res) => {
+app.patch('/api/provider/containers/:id', requireApprovedProvider, requireTerms, wrap(async (req, res) => {
   const id = Number(req.params.id);
   const cur = getContainer(id);
   if (!cur || cur.provider_id !== req.user.id) throw new HttpError(404, 'Container not found');
@@ -364,18 +504,18 @@ app.get('/api/provider/bookings', requireApprovedProvider, (req, res) => {
 });
 
 // ---------- bookings (no online payment: trader and provider settle directly) ----------
-app.post('/api/bookings', requireRole('trader'), wrap(async (req, res) => {
+app.post('/api/bookings', requireRole('trader'), requireTerms, wrap(async (req, res) => {
   const b = req.body || {};
   const containerId = Number(b.container_id);
   const cbm = num(b.cbm, { min: 0.1, max: 10000, label: 'Space (CBM)' });
   const kg = num(b.weight_kg, { min: 1, max: 1e6, label: 'Weight (kg)' });
-  const desc = str(b.cargo_description, { required: true, label: 'Cargo description', max: 500 });
+  const desc = clean(str(b.cargo_description, { required: true, label: 'Cargo description', max: 500 }));
 
   const contactPhone = phone(b.contact_phone || req.user.phone, 'Your phone number');
 
   const booking = tx(() => {
     const c = getContainer(containerId);
-    if (!c || c.status !== 'open') throw new HttpError(404, 'This container is not open for booking');
+    if (!c || c.status !== 'open' || isBlocked(req.user.id, c.provider_id)) throw new HttpError(404, 'This container is not open for booking');
     if (c.departure_date < new Date().toISOString().slice(0, 10)) throw new HttpError(409, 'This container has already departed');
     if (cbm > c.available_cbm) throw new HttpError(409, `Only ${c.available_cbm} CBM is available now`);
     if (kg > c.available_kg) throw new HttpError(409, `Only ${c.available_kg} kg of weight capacity is available now`);
@@ -419,16 +559,17 @@ function convoFor(user, id) {
 app.get('/api/conversations', requireAuth, (req, res) => {
   const rows = db.prepare(`SELECT cv.*, t.name AS trader_name, t.company AS trader_company, p.name AS provider_name, p.company AS provider_company,
       ct.code AS container_code,
+      EXISTS (SELECT 1 FROM blocks k WHERE k.blocker_id = ? AND k.blocked_id IN (cv.trader_id, cv.provider_id)) AS blocked_by_me,
       (SELECT body FROM messages m WHERE m.conversation_id = cv.id ORDER BY m.id DESC LIMIT 1) AS last_body,
       (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = cv.id AND m.sender_id != ? AND m.read_at IS NULL) AS unread
     FROM conversations cv JOIN users t ON t.id = cv.trader_id JOIN users p ON p.id = cv.provider_id
     LEFT JOIN containers ct ON ct.id = cv.container_id
-    WHERE cv.trader_id = ? OR cv.provider_id = ? ORDER BY COALESCE(cv.last_message_at, cv.created_at) DESC`).all(req.user.id, req.user.id, req.user.id);
+    WHERE cv.trader_id = ? OR cv.provider_id = ? ORDER BY COALESCE(cv.last_message_at, cv.created_at) DESC`).all(req.user.id, req.user.id, req.user.id, req.user.id);
   res.json({ conversations: rows });
 });
 
 // Traders start chats with providers; approved providers can start chats with traders who booked them.
-app.post('/api/conversations', requireMarket, wrap(async (req, res) => {
+app.post('/api/conversations', requireMarket, requireTerms, wrap(async (req, res) => {
   let traderId; let providerId;
   const containerId = req.body?.container_id ? Number(req.body.container_id) : null;
   if (req.user.role === 'trader') {
@@ -441,6 +582,7 @@ app.post('/api/conversations', requireMarket, wrap(async (req, res) => {
     traderId = Number(req.body?.trader_id);
     if (!db.prepare(`SELECT 1 FROM users WHERE id=? AND role='trader'`).get(traderId)) throw new HttpError(404, 'Trader not found');
   } else throw new HttpError(403, 'Chat is between traders and providers');
+  if (isBlocked(traderId, providerId)) throw new HttpError(403, 'Messages with this user are blocked');
   db.prepare('INSERT OR IGNORE INTO conversations (trader_id,provider_id,container_id) VALUES (?,?,?)').run(traderId, providerId, containerId);
   if (containerId) db.prepare('UPDATE conversations SET container_id=? WHERE trader_id=? AND provider_id=?').run(containerId, traderId, providerId);
   res.json({ conversation: db.prepare('SELECT * FROM conversations WHERE trader_id=? AND provider_id=?').get(traderId, providerId) });
@@ -454,7 +596,11 @@ app.get('/api/conversations/:id/messages', requireAuth, (req, res) => {
 
 function sendMessage(user, conversationId, body) {
   const c = convoFor(user, conversationId);
-  const text = str(body, { required: true, label: 'Message', max: 2000 });
+  const me = db.prepare('SELECT terms_accepted_at, suspended_at FROM users WHERE id=?').get(user.id);
+  if (!me || me.suspended_at) throw new HttpError(401, 'Please log in');
+  if (!me.terms_accepted_at) throw new HttpError(403, 'Please accept the terms of use first');
+  if (isBlocked(c.trader_id, c.provider_id)) throw new HttpError(403, 'Messages with this user are blocked');
+  const text = clean(str(body, { required: true, label: 'Message', max: 2000 }));
   const r = db.prepare('INSERT INTO messages (conversation_id,sender_id,body) VALUES (?,?,?)').run(c.id, user.id, text);
   db.prepare(`UPDATE conversations SET last_message_at=datetime('now') WHERE id=?`).run(c.id);
   const msg = db.prepare('SELECT * FROM messages WHERE id=?').get(Number(r.lastInsertRowid));
@@ -468,7 +614,10 @@ app.post('/api/conversations/:id/messages', requireAuth, wrap(async (req, res) =
 
 // ---------- realtime ----------
 io.use((socket, next) => {
-  socket.user = userFromToken(parseCookies(socket.handshake.headers.cookie).sid);
+  // Cookies are only trusted from our own page; the phone apps send their token explicitly.
+  const appToken = bearer(`Bearer ${socket.handshake.auth?.token || ''}`);
+  const token = appToken || (APP_ORIGINS.includes(socket.handshake.headers.origin) ? null : parseCookies(socket.handshake.headers.cookie).sid);
+  socket.user = userFromToken(token);
   return socket.user ? next() : next(new Error('unauthorised'));
 });
 io.on('connection', (socket) => {

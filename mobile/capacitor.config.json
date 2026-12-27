@@ -1,0 +1,17 @@
+{
+  "appId": "app.cargospace.mobile",
+  "appName": "CargoSpace",
+  "webDir": "www",
+  "backgroundColor": "#14213d",
+  "plugins": {
+    "SystemBars": {
+      "style": "DARK",
+      "insetsHandling": "native",
+      "initialViewportFitValueHint": "cover"
+    },
+    "Keyboard": {
+      "resize": "native",
+      "resizeOnFullScreen": true
+    }
+  }
+}

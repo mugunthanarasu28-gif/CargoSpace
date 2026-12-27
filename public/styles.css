@@ -105,3 +105,39 @@ th { color: var(--muted); font-weight: 600; font-size: .78rem; text-transform: u
 .steps { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0; }
 .steps span { padding: 4px 10px; border-radius: 999px; background: #eef2f7; font-size: .8rem; color: var(--muted); }
 .steps span.done { background: #e3f6ea; color: var(--ok); } .steps span.now { background: #fff5e0; color: var(--warn); font-weight: 700; }
+
+.narrow { max-width: 640px; margin: 0 auto; }
+.legal { max-width: 760px; } .legal h2 { margin-top: 1.4em; }
+label.agree { flex-direction: row; align-items: flex-start; gap: 8px; color: var(--ink); font-weight: 500; }
+label.agree input { width: auto; margin-top: 4px; }
+.offline { background: #fff5e0; color: var(--warn); text-align: center; padding: 6px 12px; font-size: .85rem; font-weight: 600; }
+
+/* Keep clear of notches, status bars and gesture bars in the phone apps. */
+header.top { padding-top: env(safe-area-inset-top, 0px); padding-left: env(safe-area-inset-left, 0px); padding-right: env(safe-area-inset-right, 0px); }
+.modal { padding-bottom: calc(20px + env(safe-area-inset-bottom, 0px)); }
+.toast { bottom: calc(16px + env(safe-area-inset-bottom, 0px)); }
+
+@media (max-width: 720px) {
+  input, select, textarea { font-size: 16px; } /* below 16px, iPhones zoom in when a field is tapped */
+  button, .btn { min-height: 44px; }
+  .who { display: none; }
+
+  /* Signed-in menu becomes a tab bar at the bottom, like other phone apps. */
+  .signed-in nav.main { position: fixed; left: 0; right: 0; bottom: 0; z-index: 30; background: var(--ink); gap: 0; flex-wrap: nowrap; padding: 0 0 env(safe-area-inset-bottom, 0px); border-top: 1px solid rgba(255,255,255,.12); }
+  .signed-in nav.main a { flex: 1; min-width: 0; min-height: 52px; display: flex; align-items: center; justify-content: center; text-align: center; font-size: .8rem; line-height: 1.2; padding: 4px; border-radius: 0; border-top: 3px solid transparent; }
+  #filters .fields { grid-template-columns: 1fr 1fr; }
+  .signed-in nav.main a.active, .signed-in nav.main a:hover { background: none; }
+  .signed-in nav.main a.active { border-top-color: var(--accent); }
+  .signed-in main { padding-bottom: calc(80px + env(safe-area-inset-bottom, 0px)); }
+  .signed-in .toast { bottom: calc(68px + env(safe-area-inset-bottom, 0px)); }
+  .keyboard-open.signed-in nav.main { display: none; }
+  .keyboard-open.signed-in main { padding-bottom: 12px; }
+  .signed-in .chat { height: calc(100dvh - 146px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)); min-height: 200px; }
+  .keyboard-open.signed-in .chat { height: calc(100dvh - 84px - env(safe-area-inset-top, 0px)); }
+  .chat .pane { min-height: 0; } .chat .pane-head .row { gap: 0; }
+
+  table, tbody, tr, td { display: block; } thead { display: none; }
+  tr { padding: 10px 0; border-bottom: 1px solid var(--line); } tr:last-child { border-bottom: 0; }
+  td { border: 0; padding: 3px 0; } td.row { display: flex; }
+  td[data-label]::before { content: attr(data-label); display: block; font-size: .72rem; font-weight: 600; color: var(--muted); text-transform: uppercase; }
+}
