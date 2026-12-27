@@ -1,6 +1,6 @@
 # CargoSpace
 
-Web app where small exporters and importers find and book spare space in partially filled containers, trucks, rail wagons and air ULDs from verified local logistics providers. Works on phones and desktops.
+Web app where small exporters and importers find and book spare space in partially filled containers, trucks, rail wagons and air ULDs from verified local logistics providers. It runs in any browser and as Android and iOS apps, all from the same code.
 
 ## Run it
 
@@ -37,6 +37,21 @@ Data lives in `data/cargo.db`. Delete that folder to start fresh. Set `SEED_DEMO
 
 **Chat.** One-to-one trader and provider chat with real-time delivery, typing indicator and unread counts. Traders start a chat from any container; providers from a booking.
 
+**Safety and accounts.** Users accept terms at sign-up, can report or block each other, and can delete their account in the app or at `/delete-account`. Admins review reports and suspend users. Abusive words are stopped before posting.
+
+## Phone apps
+
+`mobile/` wraps the same screens as Android and iOS apps with [Capacitor](https://capacitorjs.com). The screens ship inside the app and talk to your hosted server.
+
+```bash
+npm install
+cd mobile && npm install
+CARGOSPACE_SERVER=https://your-server npm run sync   # PowerShell: $env:CARGOSPACE_SERVER="https://your-server"; npm run sync
+npx cap open android                                 # needs Android Studio; `ios` needs a Mac with Xcode
+```
+
+GitHub Actions builds both apps on every pull request and uses them on an Android emulator and an iPhone simulator. To publish, follow [docs/STORE_GUIDE.md](docs/STORE_GUIDE.md). Hosting is described in `render.yaml`.
+
 ## Stack
 
 Node.js + Express, SQLite (`node:sqlite`), Socket.IO for live availability and chat, and a plain HTML/CSS/JS single-page front end with no build step.
@@ -46,13 +61,15 @@ src/server.js        API routes, booking logic, realtime
 src/db.js            schema and demo seed
 src/quality.js       provider data-quality scoring
 public/              index.html, app.js, styles.css
+src/pages.js         privacy, terms, support and account deletion pages
 test/flow.test.js    end-to-end test
+mobile/              Android and iOS apps
 ```
 
 ## Not in this first version
 
 - Document uploads for provider applications (GST certificate, licence scans)
-- Email/SMS notifications, password reset, OTP verification
+- Push, email or SMS notifications, password reset, OTP verification
 - Online payment (removed; see git history for the earlier Razorpay version), invoices/GST
 - Map/distance search for "nearby" containers (currently text match on origin/destination)
-- Production hardening: HTTPS, rate limiting, Postgres for multi-server deployments
+- Postgres for running more than one server
