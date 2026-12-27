@@ -47,8 +47,8 @@ input:focus, select:focus, textarea:focus { outline: 2px solid rgba(11,110,79,.2
 .pill.ship { background: #e3f0fb; color: #1a5f99; } .pill.rail { background: #f3e8fb; color: #6c3483; }
 .pill.road { background: #fdf2e0; color: #9a5b00; } .pill.air { background: #e6f7f1; color: #0b6e4f; }
 .pill.approved, .pill.confirmed { background: #e3f6ea; color: var(--ok); }
-.pill.rejected, .pill.cancelled, .pill.expired { background: #fbe9e7; color: var(--danger); }
-.pill.submitted, .pill.pending_payment, .pill.inspection_scheduled, .pill.changes_requested { background: #fff5e0; color: var(--warn); }
+.pill.rejected, .pill.cancelled { background: #fbe9e7; color: var(--danger); }
+.pill.submitted, .pill.inspection_scheduled, .pill.changes_requested { background: #fff5e0; color: var(--warn); }
 
 .container-card h3 { margin: 6px 0 2px; }
 .route { font-weight: 700; font-size: 1.02rem; }
@@ -59,6 +59,8 @@ input:focus, select:focus, textarea:focus { outline: 2px solid rgba(11,110,79,.2
 .stats div { background: #f7f9fc; border-radius: 8px; padding: 6px 8px; }
 .stats b { display: block; font-size: 1.05rem; }
 .stats span { font-size: .72rem; color: var(--muted); text-transform: uppercase; letter-spacing: .4px; }
+.contact { background: #eef6f2; border-radius: 8px; padding: 8px 10px; margin: 8px 0; }
+.tel { font-weight: 700; white-space: nowrap; }
 .flash { animation: flash 1.2s ease; }
 @keyframes flash { 0% { box-shadow: 0 0 0 3px var(--accent); } 100% { box-shadow: var(--shadow); } }
 .live { display: inline-flex; align-items: center; gap: 6px; font-size: .8rem; color: var(--ok); font-weight: 600; }

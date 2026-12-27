@@ -1,7 +1,7 @@
 /* CargoSpace front end: a small hash-routed single page app with no build step. */
 (() => {
   const $app = document.getElementById('app');
-  const state = { user: null, provider: null, payment: null, socket: null, unread: 0, containers: new Map(), activeConvo: null };
+  const state = { user: null, provider: null, socket: null, unread: 0, containers: new Map(), activeConvo: null };
 
   // ---------- utilities ----------
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -58,13 +58,15 @@
     return bg;
   }
 
+  const callLink = (phone) => (phone ? `<a class="tel" href="tel:${esc(String(phone).replace(/[^\d+]/g, ''))}">${esc(phone)}</a>` : '<span class="muted">No phone given</span>');
+
   const go = (hash) => { location.hash = hash; };
   const isMarketUser = () => state.user && (state.user.role !== 'provider' || state.user.provider_status === 'approved');
 
   // ---------- session & realtime ----------
   async function loadMe() {
     const me = await api('/api/me');
-    state.user = me.user; state.provider = me.provider || null; state.payment = me.payment;
+    state.user = me.user; state.provider = me.provider || null;
     if (state.user && !state.socket) connectSocket();
     if (!state.user && state.socket) { state.socket.disconnect(); state.socket = null; }
     if (state.user) refreshUnread();
@@ -85,8 +87,8 @@
         if (el) { el.textContent = 'typing…'; clearTimeout(el._t); el._t = setTimeout(() => { el.textContent = ''; }, 2000); }
       }
     });
-    s.on('booking:new', () => { toast('New paid booking received'); if (route().name === 'provider') render(); });
-    s.on('booking:update', () => { if (route().name === 'bookings') render(); });
+    s.on('booking:new', () => { toast('New booking received'); if (route().name === 'provider') render(); });
+    s.on('booking:cancelled', (d) => { toast(`A booking on ${d.code} was cancelled`); if (['bookings', 'provider'].includes(route().name)) render(); });
     s.on('provider:status', async () => { await loadMe(); toast('Your application status changed'); render(); });
     s.on('admin:applications', () => { if (route().name === 'admin') render(); });
   }
@@ -152,13 +154,13 @@
     $app.innerHTML = `
       <section class="hero stack">
         <h1>Ship small consignments in spare container space</h1>
-        <p>Exporters and importers find partially filled containers, trucks, wagons and air ULDs from verified local logistics providers, book the space they need and pay online in minutes.</p>
+        <p>Exporters and importers find partially filled containers, trucks, wagons and air ULDs from verified local logistics providers, reserve the space they need and call the driver or provider directly.</p>
         <div class="row"><a class="btn" style="background:var(--accent);border-color:var(--accent);color:var(--ink)" href="#/register">I'm a trader</a><a class="btn secondary" href="#/apply">I'm a logistics provider</a><a href="#/login" style="color:#fff">Log in</a></div>
       </section>
       <div class="choices" style="margin-top:20px">
         <div class="card"><h3>Live availability</h3><p class="muted">See free space container by container, updated the moment someone books.</p></div>
         <div class="card"><h3>Verified providers</h3><p class="muted">Rail, road, sea and air providers are approved only after an inspection and a data quality review.</p></div>
-        <div class="card"><h3>Book, pay and chat</h3><p class="muted">Reserve space with one click, pay through the gateway and talk to the provider directly.</p></div>
+        <div class="card"><h3>Contact directly</h3><p class="muted">See the driver and cargo details, then call or message to agree pickup and price. No online payment.</p></div>
       </div>`;
   }
 
@@ -266,6 +268,8 @@
           <div><b>${inr(c.price_per_cbm)}</b><span>per CBM</span></div>
         </div>
         <div class="small">By <b>${esc(c.provider_company || c.provider_name)}</b></div>
+        ${c.cargo_details ? `<div class="small"><b>Cargo:</b> ${esc(c.cargo_details)}</div>` : ''}
+        ${c.contact_name ? `<div class="contact"><span class="small muted">Driver / contact</span><div class="row spread"><b>${esc(c.contact_name)}</b>${callLink(c.contact_phone)}</div></div>` : ''}
         ${c.notes ? `<div class="small muted">${esc(c.notes)}</div>` : ''}
         <div class="row" style="margin-top:10px">
           ${canBook ? `<button data-book="${c.id}">Book space</button>` : ''}
@@ -346,66 +350,38 @@
           <label>Space needed (CBM)<input name="cbm" type="number" step="0.1" min="0.1" max="${c.available_cbm}" required></label>
           <label>Gross weight (kg)<input name="weight_kg" type="number" step="1" min="1" max="${c.available_kg}" required></label>
           <label class="full">What are you shipping?<input name="cargo_description" required placeholder="e.g. 40 cartons of cotton garments, HS 6109"></label>
+          <label class="full">Your phone number (shared with the provider)<input name="contact_phone" inputmode="tel" value="${esc(state.user.phone || '')}" required></label>
         </div>
-        <div class="row spread"><span>Total</span><b id="bk-total" class="score">${inr(0)}</b></div>
-        <p class="small muted">Space is held for you for a few minutes while you pay. ${state.payment.gateway === 'mock' ? '<b>Test mode:</b> payments are simulated, no money moves.' : 'Payment is handled securely by Razorpay.'}</p>
+        <div class="row spread"><span>Estimated price</span><b id="bk-total" class="score">${inr(0)}</b></div>
+        <p class="small muted">Nothing is paid here. This reserves the space, and you agree price, pickup and payment directly with the provider.</p>
         <p class="error"></p>
-        <div class="row"><button type="submit">Proceed to pay</button><button type="button" class="secondary" data-close>Cancel</button></div>
+        <div class="row"><button type="submit">Reserve space</button><button type="button" class="secondary" data-close>Cancel</button></div>
       </form>`);
     const form = m.querySelector('#bk');
     form.cbm.addEventListener('input', () => { m.querySelector('#bk-total').textContent = inr((Number(form.cbm.value) || 0) * c.price_per_cbm); });
     bindForm(form, async (d) => {
       const r = await api('/api/bookings', { body: { ...d, container_id: c.id } });
       m.remove();
-      await pay(r.booking, r.payment, c);
+      const done = modal(`
+        <h2>Space reserved</h2>
+        <p>Now contact <b>${esc(r.contact.name)}</b> (${esc(r.contact.company)}) to agree pickup and payment.</p>
+        <p class="score">${callLink(r.contact.phone)}</p>
+        <p class="small muted">The provider can see your cargo details and phone number too. You can find this contact again in My bookings.</p>
+        <div class="row"><button data-close id="bk-done">See my bookings</button></div>`);
+      done.querySelector('#bk-done').onclick = () => go('#/bookings');
     });
   }
 
-  // ---------- payment ----------
-  function loadScript(src) {
-    return new Promise((res, rej) => {
-      if (document.querySelector(`script[src="${src}"]`)) return res();
-      const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = () => rej(new Error('Could not load the payment window'));
-      document.head.appendChild(s);
-    });
-  }
-
-  async function finishPayment(booking, paymentId, signature) {
-    try {
-      await api(`/api/bookings/${booking.id}/verify`, { body: { paymentId, signature } });
-      toast('Payment received. Your space is booked!');
-      go('#/bookings');
-    } catch (e) { toast(e.message, 6000); go('#/bookings'); }
-  }
-
-  async function pay(booking, p, c) {
-    if (p.gateway === 'razorpay') {
-      await loadScript(p.checkoutScript);
-      const rz = new window.Razorpay({
-        key: p.keyId, amount: p.amountPaise, currency: p.currency, order_id: p.orderId,
-        name: 'CargoSpace', description: `${c.code} ${c.origin} → ${c.destination}`,
-        prefill: { name: state.user.name, email: state.user.email, contact: state.user.phone || '' },
-        theme: { color: '#0b6e4f' },
-        handler: (resp) => finishPayment(booking, resp.razorpay_payment_id, resp.razorpay_signature),
-        modal: { ondismiss: () => { toast('Payment not completed. You can retry from My bookings while the hold lasts.'); go('#/bookings'); } },
-      });
-      rz.on('payment.failed', (r) => toast(r.error?.description || 'Payment failed'));
-      rz.open();
-      return;
-    }
-    // Mock checkout (no gateway account configured)
+  function cancelBooking(id) {
     const m = modal(`
-      <h2>Test payment</h2>
-      <p class="muted small">No payment gateway keys are configured, so this simulated checkout stands in for Razorpay.</p>
-      <p>Order <code>${esc(p.orderId)}</code></p>
-      <p class="score">${inr(p.amountPaise / 100)}</p>
-      <div class="row"><button id="mp-ok">Pay (simulate success)</button><button class="secondary" id="mp-no">Cancel</button></div>`);
-    m.querySelector('#mp-ok').onclick = async () => {
-      const sim = await api(`/api/bookings/${booking.id}/mock-pay`, { method: 'POST' });
+      <h2>Cancel this booking?</h2>
+      <p>The space is released for other traders. Call the other party too if you have already agreed a pickup.</p>
+      <div class="row"><button class="danger" id="cx-yes">Cancel booking</button><button class="secondary" data-close>Keep it</button></div>`);
+    m.querySelector('#cx-yes').onclick = async () => {
       m.remove();
-      await finishPayment(booking, sim.paymentId, sim.signature);
+      try { await api(`/api/bookings/${id}/cancel`, { method: 'POST' }); toast('Booking cancelled'); } catch (e) { toast(e.message); }
+      render();
     };
-    m.querySelector('#mp-no').onclick = () => { m.remove(); toast('Payment not completed. You can retry from My bookings while the hold lasts.'); go('#/bookings'); };
   }
 
   // ---------- trader bookings ----------
@@ -413,28 +389,24 @@
     const { bookings: list } = await api('/api/bookings');
     $app.innerHTML = `
       <div class="card"><h1>My bookings</h1>
-      ${list.length ? `<div class="table-wrap"><table><thead><tr><th>Container</th><th>Route</th><th>Departs</th><th>Space</th><th>Amount</th><th>Status</th><th></th></tr></thead><tbody>
+      ${list.length ? `<div class="table-wrap"><table><thead><tr><th>Container</th><th>Route</th><th>Departs</th><th>Space</th><th>Est. price</th><th>Driver / contact</th><th>Status</th><th></th></tr></thead><tbody>
       ${list.map((b) => `<tr>
         <td><span class="pill ${esc(b.mode)}">${b.mode === 'ship' ? 'sea' : esc(b.mode)}</span><br>${esc(b.code)}<br><span class="small muted">${esc(b.provider_company)}</span></td>
         <td>${esc(b.origin)} → ${esc(b.destination)}<br><span class="small muted">${esc(b.cargo_description)}</span></td>
         <td>${fmtDate(b.departure_date)}</td>
         <td>${b.cbm} CBM<br><span class="small muted">${b.weight_kg} kg</span></td>
-        <td>${inr(b.amount_paise / 100)}${b.gateway_payment_id ? `<br><span class="small muted">${esc(b.gateway_payment_id)}</span>` : ''}</td>
+        <td>${inr(b.amount_paise / 100)}</td>
+        <td>${esc(b.contact_name)}<br>${callLink(b.provider_phone)}</td>
         <td><span class="pill ${esc(b.status)}">${esc(label(b.status))}</span></td>
         <td class="row">
-          ${b.status === 'pending_payment' ? `<button data-pay="${b.id}">Pay now</button><button class="ghost" data-cancel="${b.id}">Cancel</button>` : ''}
           <button class="secondary" data-chat="${b.provider_id}" data-container="${b.container_id}">Message</button>
+          ${b.status === 'confirmed' ? `<button class="ghost" data-cancel="${b.id}">Cancel</button>` : ''}
         </td></tr>`).join('')}
       </tbody></table></div>` : '<p class="empty">No bookings yet. <a href="#/market">Find space</a></p>'}
       </div>`;
     $app.onclick = async (e) => {
-      const p = e.target.closest('[data-pay]');
-      if (p) {
-        const b = list.find((x) => x.id === Number(p.dataset.pay));
-        await pay(b, { ...state.payment, orderId: b.gateway_order_id, amountPaise: b.amount_paise, currency: 'INR' }, b);
-      }
       const c = e.target.closest('[data-cancel]');
-      if (c) { await api(`/api/bookings/${c.dataset.cancel}/cancel`, { method: 'POST' }); render(); }
+      if (c) cancelBooking(c.dataset.cancel);
       const ch = e.target.closest('[data-chat]');
       if (ch) startChat({ provider_id: Number(ch.dataset.chat), container_id: Number(ch.dataset.container) });
     };
@@ -480,22 +452,23 @@
     $app.innerHTML = `
       <div class="stack">
         <div class="row spread"><h1 style="margin:0">My containers</h1><div class="row"><span class="live ${state.socket?.connected ? '' : 'off'}">Live</span><button id="add">+ List spare space</button></div></div>
-        <div class="card table-wrap">${containers.length ? `<table><thead><tr><th>Container</th><th>Route</th><th>Departs</th><th>Capacity</th><th>Free now</th><th>Price/CBM</th><th>Status</th><th></th></tr></thead><tbody>
+        <div class="card table-wrap">${containers.length ? `<table><thead><tr><th>Container</th><th>Route</th><th>Driver / contact</th><th>Departs</th><th>Capacity</th><th>Free now</th><th>Price/CBM</th><th>Status</th><th></th></tr></thead><tbody>
           ${containers.map((c) => `<tr>
             <td><span class="pill ${esc(c.mode)}">${c.mode === 'ship' ? 'sea' : esc(c.mode)}</span><br>${esc(c.code)}<br><span class="small muted">${esc(c.container_type)}</span></td>
-            <td>${esc(c.origin)} → ${esc(c.destination)}</td><td>${fmtDate(c.departure_date)}</td>
+            <td>${esc(c.origin)} → ${esc(c.destination)}</td><td>${esc(c.contact_name)}<br>${callLink(c.contact_phone)}</td><td>${fmtDate(c.departure_date)}</td>
             <td>${c.capacity_cbm} CBM<br><span class="small muted">${c.capacity_kg} kg</span></td>
             <td><b>${c.available_cbm} CBM</b><br><span class="small muted">${c.available_kg} kg · ${c.fill_pct}% full</span><br><span class="small muted">${c.booked_cbm} CBM booked by traders</span></td>
             <td>${inr(c.price_per_cbm)}</td><td><span class="pill ${c.status === 'open' ? 'approved' : ''}">${esc(c.status)}</span></td>
             <td><button class="secondary" data-edit="${c.id}">Edit</button></td></tr>`).join('')}</tbody></table>` : '<p class="empty">No containers yet. List your first partially filled container so traders can book the spare space.</p>'}</div>
-        <div class="card"><h2>Bookings received</h2>${bks.length ? `<div class="table-wrap"><table><thead><tr><th>Trader</th><th>Container</th><th>Cargo</th><th>Space</th><th>Amount</th><th>Status</th><th></th></tr></thead><tbody>
-          ${bks.map((b) => `<tr><td>${esc(b.trader_name)}<br><span class="small muted">${esc(b.trader_company || '')} ${esc(b.trader_phone || '')}</span></td>
+        <div class="card"><h2>Bookings received</h2>${bks.length ? `<div class="table-wrap"><table><thead><tr><th>Trader</th><th>Container</th><th>Cargo</th><th>Space</th><th>Est. price</th><th></th></tr></thead><tbody>
+          ${bks.map((b) => `<tr><td>${esc(b.trader_name)}<br><span class="small muted">${esc(b.trader_company || '')}</span><br>${callLink(b.trader_phone)}</td>
             <td>${esc(b.code)}<br><span class="small muted">${esc(b.origin)} → ${esc(b.destination)}</span></td><td>${esc(b.cargo_description)}</td>
-            <td>${b.cbm} CBM · ${b.weight_kg} kg</td><td>${inr(b.amount_paise / 100)}</td><td><span class="pill ${esc(b.status)}">${esc(label(b.status))}</span></td>
-            <td><button class="secondary" data-chat-trader="${b.trader_user_id}" data-container="${b.container_id}">Message</button></td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">No bookings yet.</p>'}</div>
+            <td>${b.cbm} CBM · ${b.weight_kg} kg</td><td>${inr(b.amount_paise / 100)}</td>
+            <td class="row"><button class="secondary" data-chat-trader="${b.trader_user_id}" data-container="${b.container_id}">Message</button><button class="ghost" data-cancel="${b.id}">Cancel</button></td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">No bookings yet.</p>'}</div>
       </div>`;
     document.getElementById('add').onclick = () => containerForm();
     $app.onclick = (e) => {
+      const cancel = e.target.closest('[data-cancel]'); if (cancel) cancelBooking(cancel.dataset.cancel);
       const ed = e.target.closest('[data-edit]'); if (ed) containerForm(containers.find((c) => c.id === Number(ed.dataset.edit)));
       const ch = e.target.closest('[data-chat-trader]'); if (ch) startChat({ trader_id: Number(ch.dataset.chatTrader), container_id: Number(ch.dataset.container) });
     };
@@ -521,9 +494,12 @@
         <label>Already filled (kg)<input name="provider_used_kg" type="number" step="1" value="${v('provider_used_kg', 0)}"></label>
         <label>Price per CBM (₹)<input name="price_per_cbm" type="number" step="1" value="${v('price_per_cbm')}" required></label>
         ${c ? `<label>Status<select name="status">${['open', 'closed', 'departed'].map((s) => `<option ${c.status === s ? 'selected' : ''}>${s}</option>`).join('')}</select></label>` : ''}
+        <label>Driver / contact name<input name="driver_name" value="${v('driver_name')}" maxlength="120" required></label>
+        <label>Driver / contact phone<input name="driver_phone" value="${v('driver_phone')}" inputmode="tel" maxlength="20" required placeholder="10-digit mobile"></label>
+        <label class="full">Cargo details<input name="cargo_details" value="${v('cargo_details')}" maxlength="500" placeholder="What is on board and what you can take, e.g. cartons only"></label>
         <label class="full">Notes for traders<input name="notes" value="${v('notes')}" placeholder="Cargo restrictions, cut-off time, CFS location"></label>
       </div>
-      <p class="small muted">"Already filled" is space taken by your own or offline cargo. Online bookings are subtracted automatically.</p>
+      <p class="small muted">"Already filled" is space taken by your own or offline cargo. Online bookings are subtracted automatically. Registered traders can see the driver name and phone.</p>
       <p class="error"></p>
       <div class="row"><button type="submit">${c ? 'Save' : 'Publish'}</button><button type="button" class="secondary" data-close>Cancel</button></div></form>`);
     bindForm(m.querySelector('#cf'), async (d) => {

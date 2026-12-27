@@ -29,30 +29,22 @@ Data lives in `data/cargo.db`. Delete that folder to start fresh. Set `SEED_DEMO
 
 **Trader self-registration.** Exporters and importers sign up instantly with no checks.
 
-**Live container-wise availability.** Approved providers list each container/vehicle with trip, capacity (CBM and kg), space already filled offline, and price per CBM. All traders and approved providers see free space per container, with a fill bar, filters by mode/route/minimum CBM, and live updates over WebSockets the moment anyone books, pays or edits.
+**Live container-wise availability.** Approved providers list each container/vehicle with trip, capacity (CBM and kg), space already filled offline, and price per CBM. All traders and approved providers see free space per container, with a fill bar, filters by mode/route/minimum CBM, and live updates over WebSockets the moment anyone books, cancels or edits.
 
-**Click to book and pay.** A trader picks CBM and weight, sees the total, and the space is held for `HOLD_MINUTES` (15) while they pay. Overbooking is blocked inside a database transaction. Unpaid holds expire and the space is released automatically. Payment is verified on the server by signature before a booking is confirmed.
+**Driver and cargo details, direct contact.** Each listing carries a driver/contact name, phone number and cargo details. Registered traders and admins see them on the listing; other providers do not.
+
+**Click to reserve, no online payment.** A trader enters CBM, weight, cargo and a phone number, and the space is reserved at once. Overbooking is blocked inside a database transaction. The trader gets the driver's contact and the provider gets the trader's, and they agree price, pickup and payment themselves. The price shown is an estimate. Either side can cancel, which frees the space.
 
 **Chat.** One-to-one trader and provider chat with real-time delivery, typing indicator and unread counts. Traders start a chat from any container; providers from a booking.
-
-## Payment gateway
-
-`src/payments/` holds swappable gateways behind one small interface (`createOrder`, `verifyPayment`, `publicConfig`, optional `verifyWebhook`).
-
-- **mock** (default): a simulated checkout so the full flow works without any account. Never use in production.
-- **razorpay**: set `PAYMENT_GATEWAY=razorpay`, `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET` (test keys start with `rzp_test_`). Uses Razorpay Orders + Checkout and verifies the payment signature. For webhooks, point Razorpay at `POST /api/webhooks/razorpay` and set `RAZORPAY_WEBHOOK_SECRET`.
-
-To add another gateway (Cashfree, PayU, Stripe), add a module with the same shape and select it in `src/payments/index.js`.
 
 ## Stack
 
 Node.js + Express, SQLite (`node:sqlite`), Socket.IO for live availability and chat, and a plain HTML/CSS/JS single-page front end with no build step.
 
 ```
-src/server.js        API routes, booking/payment logic, realtime
+src/server.js        API routes, booking logic, realtime
 src/db.js            schema and demo seed
 src/quality.js       provider data-quality scoring
-src/payments/        mock and Razorpay gateways
 public/              index.html, app.js, styles.css
 test/flow.test.js    end-to-end test
 ```
@@ -61,7 +53,6 @@ test/flow.test.js    end-to-end test
 
 - Document uploads for provider applications (GST certificate, licence scans)
 - Email/SMS notifications, password reset, OTP verification
-- Refunds and cancellation of paid bookings (handled by chat for now)
-- Invoices/GST on bookings, provider payouts (Razorpay Route could split payments)
+- Online payment (removed; see git history for the earlier Razorpay version), invoices/GST
 - Map/distance search for "nearby" containers (currently text match on origin/destination)
 - Production hardening: HTTPS, rate limiting, Postgres for multi-server deployments
